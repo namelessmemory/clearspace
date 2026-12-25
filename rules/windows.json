@@ -1,0 +1,196 @@
+{
+  "version": 2,
+  "os": "windows",
+  "dynamic_skip_apps": [
+    "microsoft", "packages", "google", "bravesoftware", "vivaldi", "opera software",
+    "discord", "steam", "mozilla", "code", "npm-cache", "pip", "uv", "pnpm", "nuget",
+    "yarn", "jetbrains", "360chrome", "360chromex", "sogouexplorer", "d3dscache",
+    "nvidia", "nvidia corporation", "amd", "intel", "temp", "squirreltemp", "comms",
+    "package cache", "webcache", "connecteddevicesplatform"
+  ],
+  "rules": [
+    {
+      "key": "win_thumb",
+      "app": "System",
+      "desc": "Thumbnail and icon cache",
+      "kind": "SafeCache",
+      "admin": false,
+      "impact": "Thumbnails and icons rebuild automatically on demand.",
+      "items": [
+        { "type": "path", "path": "{LOCAL}\\Microsoft\\Windows\\Explorer", "filter": "thumbcache_*.db", "top_only": true },
+        { "type": "path", "path": "{LOCAL}\\Microsoft\\Windows\\Explorer", "filter": "iconcache_*.db", "top_only": true }
+      ]
+    },
+    {
+      "key": "win_shader",
+      "app": "GPU Drivers",
+      "desc": "DirectX / NVIDIA / AMD / Intel shader cache",
+      "kind": "SafeCache",
+      "admin": false,
+      "impact": "Games and 3D apps recompile shaders on next launch (brief stutter once).",
+      "items": [
+        { "type": "path", "path": "{LOCAL}\\D3DSCache" },
+        { "type": "path", "path": "{LOCAL}\\NVIDIA\\DXCache" },
+        { "type": "path", "path": "{LOCAL}\\NVIDIA\\GLCache" },
+        { "type": "path", "path": "{LOCAL}\\NVIDIA Corporation\\NV_Cache" },
+        { "type": "path", "path": "{LOCAL}\\NVIDIA\\NV_Cache" },
+        { "type": "path", "path": "{LOCAL}\\AMD\\DxCache" },
+        { "type": "path", "path": "{LOCAL}\\AMD\\DxcCache" },
+        { "type": "path", "path": "{LOCAL}\\AMD\\GLCache" },
+        { "type": "path", "path": "{LOCAL}\\Intel\\ShaderCache" }
+      ]
+    },
+    {
+      "key": "win_chrome",
+      "app": "Google Chrome",
+      "desc": "Web cache (never touches cookies, passwords, or bookmarks)",
+      "kind": "SafeCache",
+      "admin": false,
+      "impact": "Web assets reload on next visit; login sessions and bookmarks stay intact.",
+      "items": [{ "type": "chromium", "path": "{LOCAL}\\Google\\Chrome\\User Data" }]
+    },
+    {
+      "key": "win_edge",
+      "app": "Microsoft Edge",
+      "desc": "Web cache (never touches cookies, passwords, or bookmarks)",
+      "kind": "SafeCache",
+      "admin": false,
+      "impact": "Web assets reload on next visit; login sessions and bookmarks stay intact.",
+      "items": [{ "type": "chromium", "path": "{LOCAL}\\Microsoft\\Edge\\User Data" }]
+    },
+    {
+      "key": "win_brave",
+      "app": "Brave",
+      "desc": "Web cache",
+      "kind": "SafeCache",
+      "admin": false,
+      "impact": "Web assets reload on next visit; login sessions and bookmarks stay intact.",
+      "items": [{ "type": "chromium", "path": "{LOCAL}\\BraveSoftware\\Brave-Browser\\User Data" }]
+    },
+    {
+      "key": "win_vivaldi",
+      "app": "Vivaldi",
+      "desc": "Web cache",
+      "kind": "SafeCache",
+      "admin": false,
+      "impact": "Web assets reload on next visit; login sessions and bookmarks stay intact.",
+      "items": [{ "type": "chromium", "path": "{LOCAL}\\Vivaldi\\User Data" }]
+    },
+    {
+      "key": "win_opera",
+      "app": "Opera",
+      "desc": "Web cache",
+      "kind": "SafeCache",
+      "admin": false,
+      "impact": "Web assets reload on next visit; login sessions and bookmarks stay intact.",
+      "items": [{ "type": "chromium", "path": "{ROAMING}\\Opera Software\\Opera Stable" }]
+    },
+    {
+      "key": "win_firefox",
+      "app": "Firefox",
+      "desc": "Web cache",
+      "kind": "SafeCache",
+      "admin": false,
+      "impact": "Web assets reload on next visit; login sessions and bookmarks stay intact.",
+      "items": [{ "type": "firefox", "path": "{LOCAL}\\Mozilla\\Firefox\\Profiles" }]
+    },
+    {
+      "key": "win_360chrome",
+      "app": "360 Chrome",
+      "desc": "Web cache",
+      "kind": "SafeCache",
+      "admin": false,
+      "impact": "Web assets reload on next visit; login sessions and bookmarks stay intact.",
+      "items": [
+        { "type": "chromium", "path": "{LOCAL}\\360Chrome\\Chrome\\User Data" },
+        { "type": "chromium", "path": "{LOCAL}\\360ChromeX\\Chrome\\User Data" }
+      ]
+    },
+    {
+      "key": "win_sogou",
+      "app": "Sogou Explorer",
+      "desc": "Web cache",
+      "kind": "SafeCache",
+      "admin": false,
+      "impact": "Web assets reload on next visit; login sessions and bookmarks stay intact.",
+      "items": [
+        { "type": "path", "path": "{ROAMING}\\SogouExplorer\\Webkit\\Cache" },
+        { "type": "path", "path": "{ROAMING}\\SogouExplorer\\Webkit\\GPUCache" }
+      ]
+    },
+    {
+      "key": "win_vscode",
+      "app": "VS Code",
+      "desc": "Cache and logs",
+      "kind": "SafeCache",
+      "admin": false,
+      "impact": "Settings, extensions, and projects remain untouched.",
+      "items": [
+        { "type": "path", "path": "{ROAMING}\\Code\\Cache" },
+        { "type": "path", "path": "{ROAMING}\\Code\\CachedData" },
+        { "type": "path", "path": "{ROAMING}\\Code\\Code Cache" },
+        { "type": "path", "path": "{ROAMING}\\Code\\GPUCache" },
+        { "type": "path", "path": "{ROAMING}\\Code\\logs" }
+      ]
+    },
+    {
+      "key": "win_discord",
+      "app": "Discord",
+      "desc": "Media and shader cache",
+      "kind": "SafeCache",
+      "admin": false,
+      "impact": "Images and emojis re-download automatically; messages are safe.",
+      "items": [
+        { "type": "path", "path": "{ROAMING}\\discord\\Cache" },
+        { "type": "path", "path": "{ROAMING}\\discord\\Code Cache" },
+        { "type": "path", "path": "{ROAMING}\\discord\\GPUCache" },
+        { "type": "path", "path": "{ROAMING}\\discord\\ShaderCache" }
+      ]
+    },
+    {
+      "key": "win_steam_web",
+      "app": "Steam",
+      "desc": "Built-in browser cache",
+      "kind": "SafeCache",
+      "admin": false,
+      "impact": "Store and library pages reload normally.",
+      "items": [{ "type": "path", "path": "{LOCAL}\\Steam\\htmlcache" }]
+    },
+    {
+      "key": "win_steam_dl",
+      "app": "Steam",
+      "desc": "Incomplete downloads",
+      "kind": "Rebuildable",
+      "admin": false,
+      "impact": "Paused game downloads restart from zero (auto-skipped while Steam runs).",
+      "items": [{ "type": "path", "path": "{PF86}\\Steam\\steamapps\\downloading" }]
+    },
+    {
+      "key": "win_teams",
+      "app": "Microsoft Teams",
+      "desc": "App cache",
+      "kind": "Rebuildable",
+      "admin": false,
+      "impact": "May require signing back into Teams.",
+      "items": [{ "type": "path", "path": "{LOCAL}\\Packages\\MSTeams_8wekyb3d8bbwe\\LocalCache" }]
+    },
+    {
+      "key": "win_spotify",
+      "app": "Spotify",
+      "desc": "Offline music cache",
+      "kind": "Rebuildable",
+      "admin": false,
+      "impact": "Buffered/offline songs will need to re-download.",
+      "items": [{ "type": "path", "path": "{ROAMING}\\Spotify\\Storage" }]
+    },
+    {
+      "key": "win_wu",
+      "app": "Windows Update",
+      "desc": "Downloaded update packages",
+      "kind": "Rebuildable",
+      "admin": true,
+      "impact": "Pending un-installed updates will be re-downloaded.",
+      "items": [{ "type": "path", "path": "{WIN}\\SoftwareDistribution\\Download" }]
+    }
+  ]
+}

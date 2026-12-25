@@ -1,0 +1,18 @@
+# Build artifacts
+target/
+src-tauri/target/
+node_modules/
+dist/
+
+# Logs, reports, and local configs
+*.log
+*.csv
+logs/
+.env
+.env.*
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

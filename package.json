@@ -1,0 +1,12 @@
+{
+  "name": "clearspace",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Offline, zero-telemetry cross-platform disk cleaner for Windows and macOS (Rust + Tauri 2 + React/TS)",
+  "license": "MIT",
+  "scripts": {
+    "test:rust": "cargo test --workspace",
+    "dev": "tauri dev",
+    "build": "tauri build"
+  }
+}

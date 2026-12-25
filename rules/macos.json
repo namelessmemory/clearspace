@@ -1,0 +1,103 @@
+{
+  "version": 2,
+  "os": "macos",
+  "dynamic_skip_apps": [
+    "com.apple.safari", "google", "microsoft edge", "bravesoftware", "firefox",
+    "com.apple.dt.xcode", "homebrew", "cocoapods"
+  ],
+  "rules": [
+    {
+      "key": "mac_safari",
+      "app": "Safari",
+      "desc": "Web cache (requires Full Disk Access)",
+      "kind": "SafeCache",
+      "admin": true,
+      "impact": "Web assets reload on next visit; history, bookmarks, and passwords stay intact.",
+      "items": [{ "type": "path", "path": "{LIB_CACHES}/com.apple.Safari" }]
+    },
+    {
+      "key": "mac_chrome",
+      "app": "Google Chrome",
+      "desc": "Web cache",
+      "kind": "SafeCache",
+      "admin": false,
+      "impact": "Web assets reload on next visit; login sessions stay intact.",
+      "items": [{ "type": "path", "path": "{LIB_CACHES}/Google/Chrome" }]
+    },
+    {
+      "key": "mac_edge",
+      "app": "Microsoft Edge",
+      "desc": "Web cache",
+      "kind": "SafeCache",
+      "admin": false,
+      "impact": "Web assets reload on next visit; login sessions stay intact.",
+      "items": [{ "type": "path", "path": "{LIB_CACHES}/Microsoft Edge" }]
+    },
+    {
+      "key": "mac_brave",
+      "app": "Brave",
+      "desc": "Web cache",
+      "kind": "SafeCache",
+      "admin": false,
+      "impact": "Web assets reload on next visit; login sessions stay intact.",
+      "items": [{ "type": "path", "path": "{LIB_CACHES}/BraveSoftware/Brave-Browser" }]
+    },
+    {
+      "key": "mac_firefox",
+      "app": "Firefox",
+      "desc": "Web cache",
+      "kind": "SafeCache",
+      "admin": false,
+      "impact": "Web assets reload on next visit; login sessions stay intact.",
+      "items": [{ "type": "path", "path": "{LIB_CACHES}/Firefox/Profiles" }]
+    },
+    {
+      "key": "mac_logs",
+      "app": "macOS",
+      "desc": "User app logs and crash reports",
+      "kind": "SafeCache",
+      "admin": false,
+      "impact": "Removes diagnostic logs and old crash reports safely.",
+      "items": [
+        { "type": "path", "path": "{LIB_LOGS}/DiagnosticReports" },
+        { "type": "path", "path": "{HOME}/Library/Application Support/CrashReporter" }
+      ]
+    },
+    {
+      "key": "mac_homebrew",
+      "app": "Homebrew",
+      "desc": "Downloaded formula/cask cache",
+      "kind": "SafeCache",
+      "admin": false,
+      "impact": "Installed formulae stay untouched; future reinstalls re-download archives.",
+      "items": [{ "type": "path", "path": "{LIB_CACHES}/Homebrew" }]
+    },
+    {
+      "key": "mac_cocoapods",
+      "app": "CocoaPods",
+      "desc": "Pod download cache",
+      "kind": "Rebuildable",
+      "admin": false,
+      "impact": "Next `pod install` will re-download cached pods.",
+      "items": [{ "type": "path", "path": "{LIB_CACHES}/CocoaPods" }]
+    },
+    {
+      "key": "mac_xcode_derived",
+      "app": "Xcode",
+      "desc": "DerivedData build artifacts",
+      "kind": "Rebuildable",
+      "admin": false,
+      "impact": "Projects remain safe; next Xcode build takes longer to re-index and rebuild.",
+      "items": [{ "type": "path", "path": "{HOME}/Library/Developer/Xcode/DerivedData" }]
+    },
+    {
+      "key": "mac_xcode_archives",
+      "app": "Xcode",
+      "desc": "Old iOS DeviceSupport symbols",
+      "kind": "Rebuildable",
+      "admin": false,
+      "impact": "Xcode re-copies symbols if you debug an older iOS device version.",
+      "items": [{ "type": "path", "path": "{HOME}/Library/Developer/Xcode/iOS DeviceSupport" }]
+    }
+  ]
+}

@@ -1,0 +1,125 @@
+{
+  "version": 2,
+  "os": "all",
+  "dynamic_skip_apps": [],
+  "rules": [
+    {
+      "key": "dev_pip",
+      "app": "Python",
+      "desc": "pip download cache",
+      "kind": "SafeCache",
+      "admin": false,
+      "impact": "Installed packages remain safe; future installs re-download wheels.",
+      "items": [
+        { "type": "path", "path": "{LOCAL}\\pip\\cache", "whole": true },
+        { "type": "path", "path": "{LIB_CACHES}/pip" }
+      ]
+    },
+    {
+      "key": "dev_uv",
+      "app": "Python",
+      "desc": "uv download cache",
+      "kind": "SafeCache",
+      "admin": false,
+      "impact": "Future `uv` installs re-download packages.",
+      "items": [
+        { "type": "path", "path": "{LOCAL}\\uv\\cache" },
+        { "type": "path", "path": "{HOME}/.cache/uv" }
+      ]
+    },
+    {
+      "key": "dev_npm",
+      "app": "Node.js",
+      "desc": "npm package cache",
+      "kind": "SafeCache",
+      "admin": false,
+      "impact": "Future `npm install` re-downloads packages.",
+      "items": [
+        { "type": "path", "path": "{LOCAL}\\npm-cache" },
+        { "type": "path", "path": "{ROAMING}\\npm-cache" },
+        { "type": "path", "path": "{HOME}/.npm" }
+      ]
+    },
+    {
+      "key": "dev_yarn",
+      "app": "Node.js",
+      "desc": "yarn cache",
+      "kind": "SafeCache",
+      "admin": false,
+      "impact": "Future `yarn` installs re-download packages.",
+      "items": [
+        { "type": "path", "path": "{LOCAL}\\Yarn\\Cache" },
+        { "type": "path", "path": "{LIB_CACHES}/Yarn" }
+      ]
+    },
+    {
+      "key": "dev_pnpm",
+      "app": "Node.js",
+      "desc": "pnpm content-addressable store",
+      "kind": "Rebuildable",
+      "admin": false,
+      "impact": "Next `pnpm install` re-downloads packages (may take several minutes).",
+      "items": [
+        { "type": "path", "path": "{LOCAL}\\pnpm\\store" },
+        { "type": "path", "path": "{HOME}/Library/pnpm/store" }
+      ]
+    },
+    {
+      "key": "dev_cargo",
+      "app": "Rust",
+      "desc": "Cargo registry crate cache",
+      "kind": "Rebuildable",
+      "admin": false,
+      "impact": "Next Cargo build re-downloads crates.",
+      "items": [{ "type": "path", "path": "{HOME}/.cargo/registry/cache" }]
+    },
+    {
+      "key": "dev_go",
+      "app": "Go",
+      "desc": "Go module download cache",
+      "kind": "Rebuildable",
+      "admin": false,
+      "impact": "Next Go build re-downloads modules.",
+      "items": [{ "type": "path", "path": "{HOME}/go/pkg/mod/cache" }]
+    },
+    {
+      "key": "dev_gradle",
+      "app": "Java / Android",
+      "desc": "Gradle dependency cache",
+      "kind": "Rebuildable",
+      "admin": false,
+      "impact": "Next Gradle build re-downloads dependencies and slows the first run.",
+      "items": [{ "type": "path", "path": "{HOME}/.gradle/caches" }]
+    },
+    {
+      "key": "dev_maven",
+      "app": "Java / Android",
+      "desc": "Maven local repository",
+      "kind": "Rebuildable",
+      "admin": false,
+      "impact": "Next Maven build re-downloads dependencies.",
+      "items": [{ "type": "path", "path": "{HOME}/.m2/repository" }]
+    },
+    {
+      "key": "dev_jetbrains",
+      "app": "JetBrains IDE",
+      "desc": "IDE indexes and caches",
+      "kind": "Rebuildable",
+      "admin": false,
+      "impact": "Projects and settings are safe; IDEs rebuild indexes on next open.",
+      "items": [
+        { "type": "jetbrains", "path": "{LOCAL}\\JetBrains" },
+        { "type": "jetbrains", "path": "{LIB_CACHES}/JetBrains" }
+      ]
+    },
+    {
+      "key": "dev_huggingface",
+      "app": "HuggingFace",
+      "desc": "AI model download cache",
+      "kind": "Rebuildable",
+      "admin": false,
+      "impact": "Contains downloaded AI model weights; re-downloading can be very large.",
+      "items": [{ "type": "path", "path": "{HOME}/.cache/huggingface/hub" }]
+    }
+  ]
+}

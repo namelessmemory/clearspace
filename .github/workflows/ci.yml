@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+jobs:
+  validate-and-test:
+    strategy:
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate rule JSON packs
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Check JSON syntax
+        run: |
+          node -e "
+            const fs = require('fs');
+            for (const f of ['package.json', 'rules/windows.json', 'rules/macos.json', 'rules/dev_common.json']) {
+              const obj = JSON.parse(fs.readFileSync(f, 'utf8'));
+              console.log('OK', f, obj.rules ? obj.rules.length + ' rules' : '');
+            }
+          "
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run Rust workspace tests
+        run: cargo test --workspace
