@@ -226,14 +226,26 @@ jobs:
           fi
 
           APP_PATH="$(find target src-tauri/target -maxdepth 6 -path '*universal-apple-darwin/release/bundle/macos/*.app' 2>/dev/null | head -n 1 || true)"
-          if [[ -z "${APP_PATH}" || ! -d "${APP_PATH}" ]]; then
-            echo "ERROR: Could not locate universal ClearSpace.app bundle." >&2
-            exit 1
-          fi
 
-          EXEC_PATH="${APP_PATH}/Contents/MacOS/clearspace"
-          if [[ ! -f "${EXEC_PATH}" ]]; then
-            EXEC_PATH="$(find "${APP_PATH}/Contents/MacOS" -type f -perm +111 | head -n 1)"
+          EXEC_PATH=""
+          for candidate in \
+            "target/universal-apple-darwin/release/clearspace" \
+            "src-tauri/target/universal-apple-darwin/release/clearspace"; do
+            if [[ -f "${candidate}" ]]; then
+              EXEC_PATH="${candidate}"
+              break
+            fi
+          done
+          if [[ -z "${EXEC_PATH}" && -n "${APP_PATH}" && -d "${APP_PATH}" ]]; then
+            if [[ -f "${APP_PATH}/Contents/MacOS/clearspace" ]]; then
+              EXEC_PATH="${APP_PATH}/Contents/MacOS/clearspace"
+            else
+              EXEC_PATH="$(find "${APP_PATH}/Contents/MacOS" -type f -perm +111 | head -n 1 || true)"
+            fi
+          fi
+          if [[ -z "${EXEC_PATH}" || ! -f "${EXEC_PATH}" ]]; then
+            echo "ERROR: Could not locate universal clearspace executable." >&2
+            exit 1
           fi
           echo "Verifying universal binary architectures for: ${EXEC_PATH}"
           ARCH_INFO="$(lipo -info "${EXEC_PATH}")"
@@ -249,6 +261,10 @@ jobs:
           if [[ -n "${DMG_PATH}" && -f "${DMG_PATH}" ]]; then
             cp -f "${DMG_PATH}" "${DMG_OUT}"
           else
+            if [[ -z "${APP_PATH}" || ! -d "${APP_PATH}" ]]; then
+              echo "ERROR: Could not locate DMG or fallback ClearSpace.app bundle." >&2
+              exit 1
+            fi
             STAGE_DIR="dmg-stage"
             rm -rf "${STAGE_DIR}"
             mkdir -p "${STAGE_DIR}"
@@ -279,6 +295,7 @@ jobs:
       TAG: ${{ needs.prepare.outputs.tag }}
       VERSION: ${{ needs.prepare.outputs.version }}
       GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
     steps:
       - name: Download all platform artifacts
         uses: actions/download-artifact@v4
@@ -314,10 +331,10 @@ jobs:
           SIZE_ZIP="$(du -h "dist-release/ClearSpace-${TAG}-windows-x64-portable.zip" | cut -f1)"
           SIZE_SETUP="$(du -h "dist-release/ClearSpace-${TAG}-windows-x64-setup.exe" | cut -f1)"
           SIZE_DMG="$(du -h "dist-release/ClearSpace-${TAG}-macos-universal.dmg" | cut -f1)"
-          SUMS_CONTENT="$(cat dist-release/SHA256SUMS.txt)"
+          export SIZE_ZIP SIZE_SETUP SIZE_DMG
 
-          cat > release-notes.md <<EOF
-          ## ClearSpace ${TAG}
+          cat > release-notes.md.tmpl <<'EOF'
+          ## ClearSpace __TAG__
 
           **100% 离线、零遥测的开源跨平台磁盘清理工具**（Windows + macOS，Rust + Tauri 2 + React/TypeScript）  
           **100% offline, zero-telemetry, open-source cross-platform disk cleaner** for Windows & macOS.
@@ -329,7 +346,7 @@ jobs:
           - **极速与轻量 / Fast & Lightweight**：Windows 实测快速智能扫描 **125 ms**（全量扫描 286 ms），峰值内存仅 **32.9 MB**。
           - **五层独立安全防线 / 5-Layer Safety Kernel**：抽象路径令牌、根与子路径双重禁穿透符号链接/联接、硬编码内核黑名单（含微信/`xwechat_files`/QQ/Telegram/钥匙串/浏览器凭证）、200 文件内容感知采样守卫、回收站/废纸篓 + 注册表/任务备份撤销账本。
           - **100% 离线零遥测 / Offline & Zero Telemetry**：零网络请求依赖、零埋点分析、零远程更新检查，规则库透明可审计。
-          - **零干扰智能引导 / Guided Cleanup**：4 层分级（\`AutoSafe\` / \`AdminLocked\` / \`PromptCards\` / \`HiddenNoise\`）、决策卡片逐项讲清后果与可撤销性、Dry-Run 与执行同源校验、撤销中心一键还原。
+          - **零干扰智能引导 / Guided Cleanup**：4 层分级（`AutoSafe` / `AdminLocked` / `PromptCards` / `HiddenNoise`）、决策卡片逐项讲清后果与可撤销性、Dry-Run 与执行同源校验、撤销中心一键还原。
 
           ---
 
@@ -337,27 +354,27 @@ jobs:
 
           | 平台 / Platform | 文件 / Asset | 大小 / Size | 说明 / Description |
           | :--- | :--- | :---: | :--- |
-          | Windows x64 | \`ClearSpace-${TAG}-windows-x64-portable.zip\` | ${SIZE_ZIP} | 免安装便携版（含 \`ClearSpace.exe\`、\`LICENSE\` 与说明） |
-          | Windows x64 | \`ClearSpace-${TAG}-windows-x64-setup.exe\` | ${SIZE_SETUP} | NSIS 安装包 / Optional NSIS installer |
-          | macOS Universal | \`ClearSpace-${TAG}-macos-universal.dmg\` | ${SIZE_DMG} | 通用镜像（Apple Silicon \`arm64\` + Intel \`x86_64\`） |
-          | All | \`SHA256SUMS.txt\` | — | 全部产物的 SHA-256 校验值 / SHA-256 checksums |
+          | Windows x64 | `ClearSpace-__TAG__-windows-x64-portable.zip` | __SIZE_ZIP__ | 免安装便携版（含 `ClearSpace.exe`、`LICENSE` 与说明） |
+          | Windows x64 | `ClearSpace-__TAG__-windows-x64-setup.exe` | __SIZE_SETUP__ | NSIS 安装包 / Optional NSIS installer |
+          | macOS Universal | `ClearSpace-__TAG__-macos-universal.dmg` | __SIZE_DMG__ | 通用镜像（Apple Silicon `arm64` + Intel `x86_64`） |
+          | All | `SHA256SUMS.txt` | — | 全部产物的 SHA-256 校验值 / SHA-256 checksums |
 
           ---
 
           ### 完整性校验 · SHA-256 Verification
 
-          \`\`\`text
-          ${SUMS_CONTENT}
-          \`\`\`
+          ```text
+          __SUMS_CONTENT__
+          ```
 
           - **Windows (PowerShell)**:
-            \`\`\`powershell
-            Get-FileHash .\ClearSpace-${TAG}-windows-x64-portable.zip -Algorithm SHA256
-            \`\`\`
+            ```powershell
+            Get-FileHash .\ClearSpace-__TAG__-windows-x64-portable.zip -Algorithm SHA256
+            ```
           - **macOS (Terminal)**:
-            \`\`\`bash
-            shasum -a 256 ClearSpace-${TAG}-macos-universal.dmg
-            \`\`\`
+            ```bash
+            shasum -a 256 ClearSpace-__TAG__-macos-universal.dmg
+            ```
 
           ---
 
@@ -367,28 +384,48 @@ jobs:
           This open-source release is not yet commercially code-signed. Verify the SHA-256 checksum above before launching:
 
           - **Windows SmartScreen**：双击提示「Windows 已保护你的电脑」时，点击 **「更多信息 → 仍要运行」**（*More info → Run anyway*）。
-          - **macOS Gatekeeper**：将 \`ClearSpace.app\` 拖入「应用程序」后，若提示无法验证开发者或已损坏，请在终端执行：
-            \`\`\`bash
+          - **macOS Gatekeeper**：将 `ClearSpace.app` 拖入「应用程序」后，若提示无法验证开发者或已损坏，请在终端执行：
+            ```bash
             xattr -d com.apple.quarantine /Applications/ClearSpace.app
             # 如嵌套组件仍提示隔离，请改用递归清除：
             xattr -dr com.apple.quarantine /Applications/ClearSpace.app
-            \`\`\`
+            ```
           EOF
+
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          sums = Path("dist-release/SHA256SUMS.txt").read_text(encoding="utf-8").strip()
+          tmpl = Path("release-notes.md.tmpl").read_text(encoding="utf-8")
+          rendered = (
+              tmpl.replace("__TAG__", os.environ["TAG"])
+              .replace("__SIZE_ZIP__", os.environ["SIZE_ZIP"])
+              .replace("__SIZE_SETUP__", os.environ["SIZE_SETUP"])
+              .replace("__SIZE_DMG__", os.environ["SIZE_DMG"])
+              .replace("__SUMS_CONTENT__", sums)
+          )
+          Path("release-notes.md").write_text(rendered, encoding="utf-8")
+          PY
+          rm -f release-notes.md.tmpl
 
       - name: Create or update Draft GitHub Release
         shell: bash
         run: |
           set -euo pipefail
-          if gh release view "${TAG}" >/dev/null 2>&1; then
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             echo "Updating existing release ${TAG} as Draft..."
             gh release edit "${TAG}" \
+              --repo "${GITHUB_REPOSITORY}" \
               --draft \
               --title "ClearSpace ${TAG}" \
               --notes-file release-notes.md
-            gh release upload "${TAG}" dist-release/* --clobber
+            gh release upload "${TAG}" dist-release/* --repo "${GITHUB_REPOSITORY}" --clobber
           else
             echo "Creating new Draft release ${TAG}..."
             gh release create "${TAG}" dist-release/* \
+              --repo "${GITHUB_REPOSITORY}" \
+              --target "${GITHUB_SHA}" \
               --draft \
               --title "ClearSpace ${TAG}" \
               --notes-file release-notes.md
