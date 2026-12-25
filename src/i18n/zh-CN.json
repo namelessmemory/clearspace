@@ -1,0 +1,20 @@
+{
+  "app.name": "ClearSpace",
+  "app.badgeOffline": "100% 离线 · 零遥测",
+  "app.subtitle": "开源跨平台磁盘清理工具（Windows + macOS）",
+  "app.milestone": "M0 工程骨架已就绪",
+  "lang.toggle": "English",
+  "ipc.title": "Rust 后端 IPC 连通性检查",
+  "ipc.buttonPing": "发送 Ping",
+  "ipc.statusPending": "正在连接本地 Rust 引擎…",
+  "ipc.statusConnected": "已连接到本地 Rust 引擎",
+  "ipc.statusBrowserMode": "当前处于浏览器预览模式，未检测到 Tauri 运行时。",
+  "ipc.statusError": "IPC 调用失败",
+  "ipc.labelMessage": "响应消息",
+  "ipc.labelVersion": "应用版本",
+  "ipc.labelOs": "操作系统",
+  "ipc.labelAdmin": "管理员权限",
+  "ipc.labelFda": "完全磁盘访问",
+  "common.yes": "是",
+  "common.no": "否"
+}

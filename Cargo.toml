@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/cleaner-core",
     "crates/cleaner-platform",
+    "src-tauri",
 ]
 
 [workspace.package]

@@ -20,15 +20,8 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Check JSON syntax
-        run: |
-          node -e "
-            const fs = require('fs');
-            for (const f of ['package.json', 'rules/windows.json', 'rules/macos.json', 'rules/dev_common.json']) {
-              const obj = JSON.parse(fs.readFileSync(f, 'utf8'));
-              console.log('OK', f, obj.rules ? obj.rules.length + ' rules' : '');
-            }
-          "
+      - name: Check JSON syntax and i18n key parity
+        run: node scripts/validate-json.mjs
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable

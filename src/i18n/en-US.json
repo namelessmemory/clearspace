@@ -1,0 +1,20 @@
+{
+  "app.name": "ClearSpace",
+  "app.badgeOffline": "100% Offline · Zero Telemetry",
+  "app.subtitle": "Open-source cross-platform disk cleaner (Windows + macOS)",
+  "app.milestone": "M0 Bootstrap Ready",
+  "lang.toggle": "中文",
+  "ipc.title": "Rust Backend IPC Connectivity",
+  "ipc.buttonPing": "Send Ping",
+  "ipc.statusPending": "Connecting to local Rust engine…",
+  "ipc.statusConnected": "Connected to local Rust engine",
+  "ipc.statusBrowserMode": "Running in browser preview mode; Tauri runtime not detected.",
+  "ipc.statusError": "IPC call failed",
+  "ipc.labelMessage": "Response",
+  "ipc.labelVersion": "App Version",
+  "ipc.labelOs": "Operating System",
+  "ipc.labelAdmin": "Administrator",
+  "ipc.labelFda": "Full Disk Access",
+  "common.yes": "Yes",
+  "common.no": "No"
+}
