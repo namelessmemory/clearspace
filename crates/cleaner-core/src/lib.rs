@@ -38,6 +38,8 @@ pub use scanner::{
     wildcard_match, ScanProgress, TreeOpOptions, TreeOpResult,
 };
 pub use types::{
-    CleanAction, CleanTier, ContentProfile, DecisionCard, EvidenceKind, PlatformAdapter,
-    RuleEntry, RuleItem, RulePack, ScanEngine, ScanItem, SmartCleanPlan, TargetOs, UndoEntry,
+    CleanAction, CleanTier, ContentProfile, DecisionCard, DriveInfo, EvidenceKind, InstalledApp,
+    PermissionStatus, PlatformAdapter, ResidueScanOptions, RuleEntry, RuleItem, RulePack,
+    ScanEngine, ScanItem, SmartCleanPlan, SystemActionKind, SystemActionResult, TargetOs,
+    UndoEntry, UndoReport,
 };

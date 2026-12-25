@@ -1,7 +1,9 @@
 //! Shared domain types for ClearSpace cleanup rules, scan items, smart plans, and undo records.
 
+use crate::journal::UndoJournal;
+use crate::rules::TokenContext;
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 fn default_true() -> bool {
     true
@@ -117,6 +119,14 @@ pub struct ScanItem {
     #[serde(default)]
     pub value_name: Option<String>,
     #[serde(default)]
+    pub service_name: Option<String>,
+    #[serde(default)]
+    pub task_name: Option<String>,
+    #[serde(default)]
+    pub task_path: Option<String>,
+    #[serde(default)]
+    pub bundle_id: Option<String>,
+    #[serde(default)]
     pub remembered: Option<String>,
 }
 
@@ -150,6 +160,10 @@ impl Default for ScanItem {
             explicit_path: true,
             reg_full_name: None,
             value_name: None,
+            service_name: None,
+            task_name: None,
+            task_path: None,
+            bundle_id: None,
             remembered: None,
         }
     }
@@ -237,12 +251,157 @@ pub struct UndoEntry {
     pub task_path: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DriveInfo {
+    pub mount_point: String,
+    pub label: String,
+    pub file_system: String,
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+    pub is_fixed: bool,
+    pub is_system: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PermissionStatus {
+    pub os: String,
+    pub is_elevated: bool,
+    pub has_full_disk_access: bool,
+    pub current_user: Option<String>,
+    pub current_sid: Option<String>,
+    pub target_user_sid: Option<String>,
+    pub target_profile: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstalledApp {
+    pub name: String,
+    pub identifier: Option<String>,
+    pub publisher: Option<String>,
+    pub install_location: Option<String>,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResidueScanOptions {
+    pub include_files: bool,
+    pub include_services: bool,
+    pub include_tasks: bool,
+    pub deep: bool,
+    #[serde(default)]
+    pub extra_installed_names: Vec<String>,
+}
+
+impl Default for ResidueScanOptions {
+    fn default() -> Self {
+        Self {
+            include_files: true,
+            include_services: true,
+            include_tasks: true,
+            deep: false,
+            extra_installed_names: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub enum SystemActionKind {
+    WinSxSCleanup,
+    DeliveryOptimization,
+    TimeMachineSnapshots,
+    XcodeUnavailableSimulators,
+    HomebrewCleanup,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemActionResult {
+    pub action: SystemActionKind,
+    pub success: bool,
+    pub freed_bytes: u64,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UndoReport {
+    pub session_id: String,
+    pub restored: usize,
+    pub failed: usize,
+    pub manual_items: Vec<String>,
+    pub errors: Vec<String>,
+}
+
 /// Platform-specific operations implemented in `cleaner-platform`.
-pub trait PlatformAdapter {
+pub trait PlatformAdapter: Send + Sync {
     fn is_elevated(&self) -> bool;
     fn has_full_disk_access(&self) -> bool;
+    fn permission_status(&self) -> PermissionStatus;
+    fn open_permission_settings(&self) -> Result<(), String>;
+    fn build_token_context(&self, app_self_dir: Option<&Path>) -> TokenContext;
+    fn list_drives(&self) -> Vec<DriveInfo>;
+    fn drive_free_bytes(&self, path: &Path) -> u64;
     fn move_to_trash(&self, path: &Path) -> Result<(), String>;
+    fn restore_from_trash(&self, original_path: &Path) -> Result<(), String>;
     fn recycle_bin_size(&self) -> u64;
     fn clear_recycle_bin(&self) -> Result<u64, String>;
     fn running_app_names(&self) -> Vec<String>;
+    fn running_process_paths(&self) -> Vec<PathBuf>;
+    fn list_installed_apps(&self) -> Vec<InstalledApp>;
+    fn scan_residue(&self, opts: &ResidueScanOptions) -> Vec<ScanItem>;
+    fn scan_system_deep_items(&self) -> Vec<ScanItem>;
+    fn run_system_action(&self, action: SystemActionKind) -> Result<SystemActionResult, String>;
+    fn backup_and_remove_item(
+        &self,
+        item: &ScanItem,
+        journal: &mut UndoJournal,
+    ) -> Result<u64, String>;
+    fn restore_undo_entry(&self, entry: &UndoEntry, session_dir: &Path) -> Result<(), String>;
+
+    fn restore_undo_session(&self, session_dir: &Path) -> Result<UndoReport, String> {
+        let mut session = UndoJournal::load_session(session_dir)
+            .map_err(|e| format!("failed to load undo manifest: {}", e))?;
+        let mut report = UndoReport {
+            session_id: session.session_id.clone(),
+            ..UndoReport::default()
+        };
+
+        for entry in session.entries.iter().rev() {
+            if entry.kind == "deleted" {
+                report.manual_items.push(entry.original_path.clone());
+                continue;
+            }
+            if !entry.undoable {
+                report.manual_items.push(entry.original_path.clone());
+                continue;
+            }
+            match self.restore_undo_entry(entry, session_dir) {
+                Ok(()) => report.restored += 1,
+                Err(err) => {
+                    report.failed += 1;
+                    report
+                        .errors
+                        .push(format!("{}: {}", entry.original_path, err));
+                }
+            }
+        }
+
+        if report.failed == 0 && report.restored > 0 {
+            session.undone = true;
+            let manifest_path = session_dir.join("manifest.json");
+            let tmp_path = session_dir.join("manifest.json.tmp");
+            if let Ok(json) = serde_json::to_string_pretty(&session) {
+                if std::fs::write(&tmp_path, json).is_ok() {
+                    let _ = std::fs::rename(&tmp_path, &manifest_path);
+                }
+            }
+        }
+
+        Ok(report)
+    }
 }
