@@ -5,8 +5,7 @@
 //! that safety guards refuse protected/UNC/junction/symlink targets before touching anything.
 
 use cleaner_core::{
-    CleanAction, EvidenceKind, InstalledApp, PlatformAdapter, ScanItem, TokenContext, UndoEntry,
-    UndoJournal,
+    CleanAction, EvidenceKind, InstalledApp, PlatformAdapter, TokenContext,
 };
 use cleaner_platform::common::{
     clear_dir_contents_non_reparse, measure_dir_bytes_readonly, normalize_match_name,
@@ -649,6 +648,7 @@ Would remove: /Users/demo/Library/Caches/Homebrew/bar--2.0.bottle.tar.gz (512KB)
 #[cfg(target_os = "windows")]
 mod windows_live_tests {
     use super::*;
+    use cleaner_core::{ScanItem, UndoEntry, UndoJournal};
     use cleaner_platform::windows::WindowsAdapter;
 
     #[test]

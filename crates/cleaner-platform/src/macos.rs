@@ -18,10 +18,10 @@ use crate::mac_logic::{
     parse_tmutil_local_snapshots, scan_macos_library_residue,
 };
 use cleaner_core::{
-    is_abs_posix_path, is_kernel_protected, is_metadata_reparse, is_path_guard_safe,
-    is_symlink_or_reparse, CleanAction, CleanTier, DriveInfo, EvidenceKind, InstalledApp,
-    PermissionStatus, PlatformAdapter, ResidueScanOptions, ScanEngine, ScanItem, SystemActionKind,
-    SystemActionResult, TokenContext, UndoEntry, UndoJournal,
+    is_abs_posix_path, is_kernel_protected, is_metadata_reparse, is_path_guard_safe, CleanAction,
+    CleanTier, DriveInfo, EvidenceKind, InstalledApp, PermissionStatus, PlatformAdapter,
+    ResidueScanOptions, ScanEngine, ScanItem, SystemActionKind, SystemActionResult, TokenContext,
+    UndoEntry, UndoJournal,
 };
 use std::collections::HashSet;
 use std::ffi::CString;
