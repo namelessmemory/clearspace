@@ -92,7 +92,7 @@
   "card.btnIgnore": "Ignore (Don't Ask)",
   "card.btnSkipRest": "Skip Rest & Start",
   "card.ignoreSuccess": "Ignore saved. Residue folders are tracked by fingerprint and re-surface if contents change.",
-  "drawer.title": "Dry-Run Preview Drawer",
+  "drawer.title": "Cleanup Preview Queue",
   "drawer.titleDry": "Simulated Queue (No Files Will Be Deleted)",
   "drawer.subtitle": "{count} items · Projected {size} (shares exact traversal & guards with execution)",
   "drawer.parityBadge": "Scan/Execute Parity Verified",

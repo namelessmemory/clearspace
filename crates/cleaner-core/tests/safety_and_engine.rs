@@ -154,7 +154,7 @@ fn rule_pack_loads_real_windows_json() {
         .expect("windows.json must parse and validate");
     assert_eq!(pack.version, 2);
     assert_eq!(pack.os, TargetOs::Windows);
-    assert_eq!(pack.rules.len(), 17);
+    assert_eq!(pack.rules.len(), 23);
     assert!(!pack.dynamic_skip_apps.is_empty());
 }
 
@@ -164,7 +164,7 @@ fn rule_pack_loads_real_macos_json() {
         .expect("macos.json must parse and validate");
     assert_eq!(pack.version, 2);
     assert_eq!(pack.os, TargetOs::Macos);
-    assert_eq!(pack.rules.len(), 10);
+    assert_eq!(pack.rules.len(), 15);
     assert!(!pack.dynamic_skip_apps.is_empty());
 }
 
@@ -174,20 +174,110 @@ fn rule_pack_loads_real_dev_common_json() {
         .expect("dev_common.json must parse and validate");
     assert_eq!(pack.version, 2);
     assert_eq!(pack.os, TargetOs::All);
-    assert_eq!(pack.rules.len(), 11);
+    assert_eq!(pack.rules.len(), 14);
 }
 
 #[test]
 fn rule_packs_merge_from_dir_windows_and_macos() {
     let win = load_rule_packs_from_dir(&rules_dir(), TargetOs::Windows)
         .expect("merge windows + dev_common");
-    assert_eq!(win.rules.len(), 17 + 11);
+    assert_eq!(win.rules.len(), 23 + 14);
     assert!(win.dynamic_skip_apps.contains(&"google".to_string()));
 
     let mac = load_rule_packs_from_dir(&rules_dir(), TargetOs::Macos)
         .expect("merge macos + dev_common");
-    assert_eq!(mac.rules.len(), 10 + 11);
+    assert_eq!(mac.rules.len(), 15 + 14);
     assert!(mac.dynamic_skip_apps.contains(&"homebrew".to_string()));
+}
+
+#[test]
+fn rule_validator_rejects_unknown_token_duplicate_item_and_bad_expired() {
+    let bad_tok = r#"{
+        "version": 2, "os": "windows",
+        "rules": [{
+            "key": "bad_tok", "app": "A", "desc": "D", "kind": "SafeCache", "impact": "I",
+            "items": [{ "type": "path", "path": "{BAD_TOKEN}\\Cache" }]
+        }]
+    }"#;
+    assert!(matches!(
+        load_rule_pack_from_str(bad_tok),
+        Err(RuleError::InvalidSchema(_))
+    ));
+
+    let dup_item = r#"{
+        "version": 2, "os": "windows",
+        "rules": [
+            { "key": "r1", "app": "A", "desc": "D", "kind": "SafeCache", "impact": "I",
+              "items": [{ "type": "path", "path": "{LOCAL}\\Same\\Cache" }] },
+            { "key": "r2", "app": "B", "desc": "D", "kind": "SafeCache", "impact": "I",
+              "items": [{ "type": "path", "path": "{local}/same/cache" }] }
+        ]
+    }"#;
+    assert!(matches!(
+        load_rule_pack_from_str(dup_item),
+        Err(RuleError::InvalidSchema(_))
+    ));
+
+    let bad_expired = r#"{
+        "version": 2, "os": "windows",
+        "rules": [{
+            "key": "exp0", "app": "Sys", "desc": "D", "kind": "Expired", "impact": "I",
+            "items": [{ "type": "path", "path": "{TEMP}" }]
+        }]
+    }"#;
+    assert!(matches!(
+        load_rule_pack_from_str(bad_expired),
+        Err(RuleError::InvalidSchema(_))
+    ));
+}
+
+#[test]
+fn all_real_rules_expand_safely_without_duplicates_or_unresolved_tokens() {
+    let win_rs = load_rule_packs_from_dir(&rules_dir(), TargetOs::Windows).unwrap();
+    let win_ctx = windows_ctx();
+    let win_targets = expand_rule_targets(&win_rs.rules, &win_ctx, TargetOs::Windows);
+    assert!(win_targets.len() >= 30);
+    let mut seen_win = std::collections::HashSet::new();
+    for t in &win_targets {
+        let s = t.path.to_string_lossy();
+        assert!(!s.contains('{') && !s.contains('}'), "unresolved token in {}", s);
+        assert!(is_path_guard_safe_str(&s, Some(&win_ctx)), "unsafe target {}", s);
+        assert!(!is_kernel_protected_str(&s), "kernel protected target {}", s);
+        let key = (
+            s.to_ascii_lowercase().replace('\\', "/"),
+            t.filter.as_deref().unwrap_or("").to_ascii_lowercase(),
+            t.top_only,
+            t.whole,
+            t.old_days,
+        );
+        assert!(seen_win.insert(key), "duplicate expanded windows target {}", s);
+        if t.evidence_kind == EvidenceKind::Expired {
+            assert!(t.old_days > 0, "expired rule '{}' must have old_days > 0", t.rule_key);
+        }
+    }
+
+    let mac_rs = load_rule_packs_from_dir(&rules_dir(), TargetOs::Macos).unwrap();
+    let mac_ctx = macos_ctx();
+    let mac_targets = expand_rule_targets(&mac_rs.rules, &mac_ctx, TargetOs::Macos);
+    assert!(mac_targets.len() >= 25);
+    let mut seen_mac = std::collections::HashSet::new();
+    for t in &mac_targets {
+        let s = t.path.to_string_lossy();
+        assert!(!s.contains('{') && !s.contains('}'), "unresolved token in {}", s);
+        assert!(is_path_guard_safe_str(&s, Some(&mac_ctx)), "unsafe target {}", s);
+        assert!(!is_kernel_protected_str(&s), "kernel protected target {}", s);
+        let key = (
+            s.to_ascii_lowercase().replace('\\', "/"),
+            t.filter.as_deref().unwrap_or("").to_ascii_lowercase(),
+            t.top_only,
+            t.whole,
+            t.old_days,
+        );
+        assert!(seen_mac.insert(key), "duplicate expanded macOS target {}", s);
+        if t.evidence_kind == EvidenceKind::Expired {
+            assert!(t.old_days > 0, "expired rule '{}' must have old_days > 0", t.rule_key);
+        }
+    }
 }
 
 #[test]
@@ -376,6 +466,7 @@ fn expand_chromium_skips_credentials_and_symlink_profiles() {
             filter: None,
             top_only: false,
             whole: false,
+            old_days: 0,
         }],
     };
     let ctx = TokenContext::default();
@@ -435,6 +526,7 @@ fn expand_firefox_and_jetbrains_skip_linked_dirs() {
                 filter: None,
                 top_only: false,
                 whole: false,
+                old_days: 0,
             }],
         },
         RuleEntry {
@@ -450,6 +542,7 @@ fn expand_firefox_and_jetbrains_skip_linked_dirs() {
                 filter: None,
                 top_only: false,
                 whole: false,
+                old_days: 0,
             }],
         },
     ];
@@ -1085,6 +1178,7 @@ fn parallel_scanner_returns_deterministic_order_and_progress() {
             filter: None,
             top_only: false,
             whole: false,
+            old_days: 0,
         });
     }
 
@@ -1187,8 +1281,88 @@ fn scan_targets_parallel_handles_empty_input_and_missing_dirs() {
         filter: None,
         top_only: false,
         whole: false,
+        old_days: 0,
     }];
     assert!(scan_targets_parallel(&targets, &TokenContext::default(), Some(2), None).is_empty());
+}
+
+#[test]
+fn parallel_work_stealing_scanner_matches_tree_operation_parity() {
+    let fx = TempDir::new("ws_parity");
+    let big = fx.path().join("big_store");
+    let canary_dir = fx.path().join("outside_canary");
+    write_file(&canary_dir.join("secret.docx"), b"CANARY");
+    for d in 0..8 {
+        for f in 0..5 {
+            write_file(
+                &big.join(format!("sub_{}", d)).join(format!("file_{}.bin", f)),
+                &vec![42u8; (d + 1) * 100 + f],
+            );
+        }
+    }
+    write_file(&big.join("top.log"), b"toplog");
+    create_dir_link(&big.join("sub_0").join("link_to_canary"), &canary_dir);
+
+    let aged_dir = fx.path().join("aged_tmp");
+    write_file(&aged_dir.join("fresh.tmp"), b"fresh");
+
+    let targets = vec![
+        ExpandedTarget {
+            rule_key: "ws_big".to_string(),
+            app: "Store".to_string(),
+            desc: "Big tree".to_string(),
+            evidence_kind: EvidenceKind::Rebuildable,
+            needs_admin: false,
+            impact: "".to_string(),
+            path: big.clone(),
+            filter: None,
+            top_only: false,
+            whole: false,
+            old_days: 0,
+        },
+        ExpandedTarget {
+            rule_key: "ws_filter".to_string(),
+            app: "Log".to_string(),
+            desc: "Top log".to_string(),
+            evidence_kind: EvidenceKind::SafeCache,
+            needs_admin: false,
+            impact: "".to_string(),
+            path: big.clone(),
+            filter: Some("*.log".to_string()),
+            top_only: true,
+            whole: false,
+            old_days: 0,
+        },
+        ExpandedTarget {
+            rule_key: "ws_aged".to_string(),
+            app: "Temp".to_string(),
+            desc: "Old temp".to_string(),
+            evidence_kind: EvidenceKind::Expired,
+            needs_admin: false,
+            impact: "".to_string(),
+            path: aged_dir,
+            filter: None,
+            top_only: false,
+            whole: false,
+            old_days: 2,
+        },
+    ];
+
+    let tree_big = tree_operation(&big, &TreeOpOptions::default(), None);
+    let items = scan_targets_parallel(&targets, &TokenContext::default(), Some(4), None);
+
+    let big_item = items.iter().find(|i| i.group_key == "ws_big").unwrap();
+    assert_eq!(big_item.files, tree_big.files);
+    assert_eq!(big_item.bytes, tree_big.bytes);
+    assert_eq!(big_item.action, CleanAction::Clear);
+
+    let filter_item = items.iter().find(|i| i.group_key == "ws_filter").unwrap();
+    assert_eq!(filter_item.files, 1);
+    assert_eq!(filter_item.bytes, 6);
+    assert_eq!(filter_item.action, CleanAction::Filtered);
+
+    // Fresh file in aged_dir must NOT be matched by 2-day cutoff.
+    assert!(items.iter().all(|i| i.group_key != "ws_aged"));
 }
 
 // ============================================================================
@@ -1247,6 +1421,9 @@ fn content_guard_detects_saves_dbs_keys_and_archives() {
         ("cert.pem", ".pem"),
         ("backup.7z", ".7z"),
         (".env", ".env"),
+        ("ext4.vhdx", ".vhdx"),
+        ("disk.vmdk", ".vmdk"),
+        ("vm.qcow2", ".qcow2"),
     ];
     for (fname, expected_ext) in cases {
         let fx = TempDir::new("cg_sensitive");
@@ -1255,6 +1432,17 @@ fn content_guard_detects_saves_dbs_keys_and_archives() {
         assert!(p.has_user_data, "failed to flag {}", fname);
         assert_eq!(p.first_user_ext, expected_ext);
     }
+
+    // Extensionless game saves inside `Saves/` directory must also trigger warning.
+    let fx_save = TempDir::new("cg_save_dir");
+    write_file(
+        &fx_save.path().join("Saves").join("farm_123").join("SaveGameInfo"),
+        b"<SaveGame/>",
+    );
+    let p_save = inspect_folder_content(fx_save.path(), DEFAULT_CONTENT_SAMPLE_LIMIT);
+    assert!(p_save.has_user_data, "failed to flag Saves/ directory");
+    assert_eq!(p_save.first_user_ext, "Saves/");
+    assert!(p_save.user_data_files >= 2);
 }
 
 #[test]

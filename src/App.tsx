@@ -85,7 +85,7 @@ export default function App() {
   const [diagnostics, setDiagnostics] = useState<AppDiagnostics | null>(null);
 
   // Smart Clean state
-  const [dryRun, setDryRun] = useState(true);
+  const [dryRun, setDryRun] = useState(false);
   const [includeDeep, setIncludeDeep] = useState(true);
   const [includeResidue, setIncludeResidue] = useState(true);
   const [scanning, setScanning] = useState(false);

@@ -24,7 +24,8 @@
       "impact": "Future `uv` installs re-download packages.",
       "items": [
         { "type": "path", "path": "{LOCAL}\\uv\\cache" },
-        { "type": "path", "path": "{HOME}/.cache/uv" }
+        { "type": "path", "path": "{HOME}/.cache/uv" },
+        { "type": "path", "path": "{LIB_CACHES}/uv" }
       ]
     },
     {
@@ -99,6 +100,40 @@
       "admin": false,
       "impact": "Next Maven build re-downloads dependencies.",
       "items": [{ "type": "path", "path": "{HOME}/.m2/repository" }]
+    },
+    {
+      "key": "dev_nuget_http",
+      "app": ".NET",
+      "desc": "NuGet HTTP download cache",
+      "kind": "SafeCache",
+      "admin": false,
+      "impact": "Future `dotnet restore` calls re-download cached metadata and packages.",
+      "items": [
+        { "type": "path", "path": "{LOCAL}\\NuGet\\v3-cache" },
+        { "type": "path", "path": "{HOME}/.local/share/NuGet/v3-cache" }
+      ]
+    },
+    {
+      "key": "dev_nuget_pkg",
+      "app": ".NET",
+      "desc": "NuGet global packages cache",
+      "kind": "Rebuildable",
+      "admin": false,
+      "impact": "Next .NET build re-downloads all packages (may take several minutes).",
+      "items": [{ "type": "path", "path": "{HOME}/.nuget/packages" }]
+    },
+    {
+      "key": "dev_conda",
+      "app": "Conda",
+      "desc": "Conda package archive cache",
+      "kind": "Rebuildable",
+      "admin": false,
+      "impact": "Existing environments stay intact; future installs re-download packages.",
+      "items": [
+        { "type": "path", "path": "{HOME}/.conda/pkgs" },
+        { "type": "path", "path": "{HOME}/miniconda3/pkgs" },
+        { "type": "path", "path": "{HOME}/anaconda3/pkgs" }
+      ]
     },
     {
       "key": "dev_jetbrains",

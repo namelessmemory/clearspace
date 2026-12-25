@@ -31,7 +31,22 @@ pub const USER_DATA_EXTENSIONS: &[&str] = &[
     ".sqlite", ".sqlite3", ".db", ".kdbx", ".pfx", ".pem", ".key", ".p12", ".env",
     // Archives
     ".zip", ".rar", ".7z", ".tar", ".gz",
+    // Virtual machine disks (e.g. WSL2, Hyper-V, VMware, VirtualBox)
+    ".vhdx", ".vhd", ".vmdk", ".qcow2", ".vdi", ".ova",
 ];
+
+/// Directory names that strongly indicate game saves or user save slots even when files inside are extensionless.
+pub const USER_DATA_DIR_NAMES: &[&str] = &[
+    "saves",
+    "savegames",
+    "save_games",
+    "savedata",
+    "save_data",
+    "savegame",
+];
+
+/// Specific filenames that strongly indicate game saves / cloud sync metadata.
+pub const USER_DATA_FILE_NAMES: &[&str] = &["savegameinfo", "steam_autocloud.vdf"];
 
 /// File extensions commonly associated with disposable logs, temps, and crash dumps.
 pub const JUNK_EXTENSIONS: &[&str] = &[
@@ -101,7 +116,8 @@ pub fn inspect_folder_content(path: &Path, max_sample: usize) -> ContentProfile 
                 Err(_) => continue,
             };
             let entry_path = entry.path();
-            let meta = match fs::symlink_metadata(&entry_path) {
+            // `DirEntry::metadata()` never follows symlinks and saves an extra syscall on Windows.
+            let meta = match entry.metadata() {
                 Ok(m) => m,
                 Err(_) => continue,
             };
@@ -111,6 +127,14 @@ pub fn inspect_folder_content(path: &Path, max_sample: usize) -> ContentProfile 
                 continue;
             }
             if meta.is_dir() {
+                let dir_name = entry.file_name().to_string_lossy().to_string();
+                let dir_lower = dir_name.to_ascii_lowercase();
+                if USER_DATA_DIR_NAMES.contains(&dir_lower.as_str()) {
+                    profile.user_data_files += 1;
+                    if profile.first_user_ext.is_empty() {
+                        profile.first_user_ext = format!("{}/", dir_name);
+                    }
+                }
                 stack.push(entry_path);
                 continue;
             }
@@ -118,9 +142,11 @@ pub fn inspect_folder_content(path: &Path, max_sample: usize) -> ContentProfile 
             profile.sampled_files += 1;
 
             let file_name = entry.file_name().to_string_lossy().to_string();
+            let file_lower = file_name.to_ascii_lowercase();
+            let mut matched_user_data = false;
             // Handle dotfiles like `.env` as well as standard extensions via `Path::extension`.
             let ext_opt = if file_name.starts_with('.') && file_name[1..].find('.').is_none() {
-                Some(file_name.to_ascii_lowercase())
+                Some(file_lower.clone())
             } else {
                 Path::new(&file_name)
                     .extension()
@@ -130,11 +156,19 @@ pub fn inspect_folder_content(path: &Path, max_sample: usize) -> ContentProfile 
             if let Some(ext) = ext_opt {
                 if is_user_data_extension(&ext) {
                     profile.user_data_files += 1;
+                    matched_user_data = true;
                     if profile.first_user_ext.is_empty() {
                         profile.first_user_ext = ext;
                     }
                 } else if is_junk_extension(&ext) {
                     profile.junk_files += 1;
+                }
+            }
+
+            if !matched_user_data && USER_DATA_FILE_NAMES.contains(&file_lower.as_str()) {
+                profile.user_data_files += 1;
+                if profile.first_user_ext.is_empty() {
+                    profile.first_user_ext = file_name;
                 }
             }
         }

@@ -204,6 +204,8 @@ pub struct RuleItem {
     pub top_only: bool,
     #[serde(default)]
     pub whole: bool,
+    #[serde(default)]
+    pub old_days: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

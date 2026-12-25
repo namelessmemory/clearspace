@@ -6,9 +6,67 @@
     "discord", "steam", "mozilla", "code", "npm-cache", "pip", "uv", "pnpm", "nuget",
     "yarn", "jetbrains", "360chrome", "360chromex", "sogouexplorer", "d3dscache",
     "nvidia", "nvidia corporation", "amd", "intel", "temp", "squirreltemp", "comms",
-    "package cache", "webcache", "connecteddevicesplatform"
+    "package cache", "webcache", "connecteddevicesplatform", "spotify", "crashdumps", "wer"
   ],
   "rules": [
+    {
+      "key": "win_temp_user",
+      "app": "System",
+      "desc": "Expired user temporary files (2+ days)",
+      "kind": "Expired",
+      "admin": false,
+      "impact": "Removes user temporary files older than 2 days while keeping active files untouched.",
+      "items": [{ "type": "path", "path": "{TEMP}", "old_days": 2 }]
+    },
+    {
+      "key": "win_temp_sys",
+      "app": "System",
+      "desc": "Expired Windows temporary files (2+ days)",
+      "kind": "Expired",
+      "admin": true,
+      "impact": "Removes Windows temporary files older than 2 days while keeping active files untouched.",
+      "items": [{ "type": "path", "path": "{WIN}\\Temp", "old_days": 2 }]
+    },
+    {
+      "key": "win_crash_dumps",
+      "app": "System",
+      "desc": "Expired application crash dumps (2+ days)",
+      "kind": "Expired",
+      "admin": false,
+      "impact": "Removes old crash dump files used only for post-mortem debugging.",
+      "items": [{ "type": "path", "path": "{LOCAL}\\CrashDumps", "old_days": 2 }]
+    },
+    {
+      "key": "win_sys_dumps",
+      "app": "System",
+      "desc": "Expired kernel & BSOD crash dumps (2+ days)",
+      "kind": "Expired",
+      "admin": true,
+      "impact": "Removes old kernel/minidump/MEMORY.DMP diagnostic files.",
+      "items": [
+        { "type": "path", "path": "{WIN}\\Minidump", "old_days": 2 },
+        { "type": "path", "path": "{WIN}\\LiveKernelReports", "old_days": 2 },
+        { "type": "path", "path": "{WIN}\\MEMORY.DMP", "old_days": 2 }
+      ]
+    },
+    {
+      "key": "win_wer_user",
+      "app": "System",
+      "desc": "Windows Error Reporting cache (current user)",
+      "kind": "SafeCache",
+      "admin": false,
+      "impact": "Removes old error reports safely.",
+      "items": [{ "type": "path", "path": "{LOCAL}\\Microsoft\\Windows\\WER" }]
+    },
+    {
+      "key": "win_wer_sys",
+      "app": "System",
+      "desc": "Windows Error Reporting cache (all users)",
+      "kind": "SafeCache",
+      "admin": true,
+      "impact": "Removes system-wide error reports safely.",
+      "items": [{ "type": "path", "path": "{PROGRAMDATA}\\Microsoft\\Windows\\WER" }]
+    },
     {
       "key": "win_thumb",
       "app": "System",
@@ -83,7 +141,10 @@
       "kind": "SafeCache",
       "admin": false,
       "impact": "Web assets reload on next visit; login sessions and bookmarks stay intact.",
-      "items": [{ "type": "chromium", "path": "{ROAMING}\\Opera Software\\Opera Stable" }]
+      "items": [
+        { "type": "chromium", "path": "{LOCAL}\\Opera Software\\Opera Stable" },
+        { "type": "chromium", "path": "{ROAMING}\\Opera Software\\Opera Stable" }
+      ]
     },
     {
       "key": "win_firefox",
@@ -181,7 +242,10 @@
       "kind": "Rebuildable",
       "admin": false,
       "impact": "Buffered/offline songs will need to re-download.",
-      "items": [{ "type": "path", "path": "{ROAMING}\\Spotify\\Storage" }]
+      "items": [
+        { "type": "path", "path": "{LOCAL}\\Spotify\\Storage" },
+        { "type": "path", "path": "{ROAMING}\\Spotify\\Storage" }
+      ]
     },
     {
       "key": "win_wu",

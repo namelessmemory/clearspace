@@ -309,6 +309,15 @@ fn parse_service_image_path_and_muicache() {
         r"C:\Apps\Demo.exe"
     );
     assert_eq!(resolve_muicache_path(r"C:\Apps\Demo.exe,1"), r"C:\Apps\Demo.exe");
+    // Non-ASCII UTF-8 paths near byte offsets must never panic.
+    assert_eq!(
+        parse_service_image_path(r"C:\Program\网易云\app.exe", r"C:\Windows", &|_| false),
+        Some(r"C:\Program\网易云\app.exe".to_string())
+    );
+    assert_eq!(
+        resolve_muicache_path(r"C:\中文应用\测试程序名称.exe"),
+        r"C:\中文应用\测试程序名称.exe"
+    );
 }
 
 #[test]
@@ -381,6 +390,9 @@ fn windows_residue_matcher_respects_stopwords_aliases_and_msi() {
     // Generic stopword-only token must NOT false-match
     assert!(!m.matches_installed("Update Service Helper"));
     assert!(is_name_protected("WindowsDefender"));
+    assert!(is_name_protected("wsl"));
+    assert!(is_name_protected("Docker"));
+    assert!(is_name_protected("DockerDesktop"));
     assert!(is_systemish_name("Microsoft Visual C++ 2015-2022 Redistributable"));
 
     let msi = UninstallEntryRecord {

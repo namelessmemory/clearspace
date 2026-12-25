@@ -364,41 +364,48 @@ pub fn run_smart_scan(
     on_progress: &(dyn Fn(ScanProgressEvent) + Send + Sync),
 ) -> Result<SmartScanResponse, String> {
     let start = Instant::now();
-    let (mut all_items, scanned_targets) = scan_rules_with_progress(adapter, cfg, on_progress)?;
 
-    if req.include_deep {
-        let found_bytes: u64 = all_items.iter().map(|i| i.bytes).sum();
-        on_progress(ScanProgressEvent {
-            phase: "system_deep".to_string(),
-            completed: scanned_targets,
-            total: scanned_targets,
-            current_path: String::new(),
-            found_items: all_items.len(),
-            found_bytes,
-        });
-        let deep = adapter.scan_system_deep_items();
-        all_items.extend(deep);
-    }
+    // Run rule scanning, deep system inspection, and residue discovery concurrently
+    // so wall-clock latency is max(rules, deep, residue) rather than their sum.
+    let (rules_res, deep_items_raw, residue_items_raw) = std::thread::scope(|s| {
+        let rules_handle = s.spawn(|| scan_rules_with_progress(adapter, cfg, on_progress));
+        let deep_handle = if req.include_deep {
+            Some(s.spawn(|| adapter.scan_system_deep_items()))
+        } else {
+            None
+        };
+        let residue_handle = if req.include_residue {
+            let residue_deep = req.residue_deep;
+            Some(s.spawn(move || {
+                adapter.scan_residue(&ResidueScanOptions {
+                    include_files: true,
+                    include_services: true,
+                    include_tasks: true,
+                    deep: residue_deep,
+                    extra_installed_names: Vec::new(),
+                })
+            }))
+        } else {
+            None
+        };
 
-    if req.include_residue {
-        let found_bytes: u64 = all_items.iter().map(|i| i.bytes).sum();
-        on_progress(ScanProgressEvent {
-            phase: "residue".to_string(),
-            completed: scanned_targets,
-            total: scanned_targets,
-            current_path: String::new(),
-            found_items: all_items.len(),
-            found_bytes,
-        });
-        let residue = adapter.scan_residue(&ResidueScanOptions {
-            include_files: true,
-            include_services: true,
-            include_tasks: true,
-            deep: req.residue_deep,
-            extra_installed_names: Vec::new(),
-        });
-        all_items.extend(residue);
-    }
+        let rules = rules_handle
+            .join()
+            .map_err(|_| "rule scan thread panicked".to_string())?;
+        let deep = match deep_handle {
+            Some(h) => h.join().unwrap_or_default(),
+            None => Vec::new(),
+        };
+        let residue = match residue_handle {
+            Some(h) => h.join().unwrap_or_default(),
+            None => Vec::new(),
+        };
+        Ok::<_, String>((rules, deep, residue))
+    })?;
+
+    let (mut all_items, scanned_targets) = rules_res?;
+    all_items.extend(deep_items_raw);
+    all_items.extend(residue_items_raw);
 
     let found_bytes: u64 = all_items.iter().map(|i| i.bytes).sum();
     on_progress(ScanProgressEvent {
@@ -724,10 +731,8 @@ pub fn run_execute_plan(
                         None
                     };
                     let keep_root = !item.whole_dir && item.action != CleanAction::WholeDir;
-                    let remove_dirs = matches!(
-                        item.action,
-                        CleanAction::Clear | CleanAction::WholeDir | CleanAction::Aged
-                    );
+                    let remove_dirs =
+                        matches!(item.action, CleanAction::Clear | CleanAction::WholeDir);
                     let opts = TreeOpOptions {
                         cutoff,
                         filter: item.filter.clone(),
@@ -1702,5 +1707,268 @@ mod tests {
         assert!(p2.ignored_folders.is_empty());
         assert!(p2.ignore_paths.is_empty());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[ignore]
+    #[cfg(target_os = "windows")]
+    fn real_machine_m4_qa_and_benchmark() {
+        use cleaner_platform::NativeAdapter;
+
+        let adapter = NativeAdapter::new();
+        let perms = adapter.permission_status();
+        println!("=== A. PERMISSION & UAC PARAM REDIRECTION ===");
+        println!(
+            "os={} elevated={} user={:?} sid={:?} profile={:?}",
+            perms.os, perms.is_elevated, perms.current_user, perms.current_sid, perms.target_profile
+        );
+
+        let (arg_sid, arg_prof) = parse_target_user_args([
+            "clearspace.exe",
+            "--target-sid",
+            "S-1-5-21-999999999-1001",
+            "--target-profile",
+            r"C:\Users\qa_standard_user",
+        ]);
+        let redirected = NativeAdapter::with_target_user(arg_sid.clone(), arg_prof.clone());
+        let redir_ctx = redirected.build_token_context(None);
+        assert_eq!(redir_ctx.profile.as_deref(), Some(r"C:\Users\qa_standard_user"));
+        assert_eq!(
+            redir_ctx.local.as_deref(),
+            Some(r"C:\Users\qa_standard_user\AppData\Local")
+        );
+        assert_eq!(
+            redir_ctx.roaming.as_deref(),
+            Some(r"C:\Users\qa_standard_user\AppData\Roaming")
+        );
+        assert_eq!(
+            redir_ctx.temp.as_deref(),
+            Some(r"C:\Users\qa_standard_user\AppData\Local\Temp")
+        );
+        assert_eq!(redir_ctx.home.as_deref(), Some(r"C:\Users\qa_standard_user"));
+        println!("PASS: --target-sid & --target-profile redirect all user tokens cleanly");
+
+        let qa_root = make_temp_dir("m4_qa");
+        let cfg = EngineConfig {
+            data_dir: qa_root.join("data"),
+            rules_dir: None,
+            app_self_dir: None,
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
+            target_os: TargetOs::Windows,
+        };
+
+        println!("=== B. REAL-MACHINE SCAN BENCHMARKS ===");
+        for (label, req) in [
+            (
+                "Quick Smart Scan (cold)",
+                ScanSmartRequest {
+                    include_deep: true,
+                    include_residue: false,
+                    residue_deep: false,
+                },
+            ),
+            (
+                "Quick Smart Scan (warm)",
+                ScanSmartRequest {
+                    include_deep: true,
+                    include_residue: false,
+                    residue_deep: false,
+                },
+            ),
+            (
+                "Full Smart Scan (+residue)",
+                ScanSmartRequest {
+                    include_deep: true,
+                    include_residue: true,
+                    residue_deep: false,
+                },
+            ),
+        ] {
+            let t0 = Instant::now();
+            let resp = run_smart_scan(&adapter, &cfg, &req, &|_| {}).unwrap();
+            let elapsed = t0.elapsed().as_millis();
+            println!(
+                "{}: {} ms (engine {} ms) | targets={} | auto_safe={} ({:.1} MB) | cards={} | admin_locked={} | noise={} | residue_items={}",
+                label,
+                elapsed,
+                resp.duration_ms,
+                resp.scanned_targets,
+                resp.plan.auto_safe.len(),
+                resp.plan.auto_safe_bytes as f64 / (1024.0 * 1024.0),
+                resp.plan.prompt_cards.len(),
+                resp.plan.admin_locked.len(),
+                resp.hidden_noise_items.len(),
+                resp.residue_items.len()
+            );
+            for card in &resp.plan.prompt_cards {
+                println!(
+                    "  card [{}] {} | {:.1} MB | undoable={} | warn={}",
+                    card.kind,
+                    card.title,
+                    card.bytes as f64 / (1024.0 * 1024.0),
+                    card.undoable,
+                    card.warning.is_some()
+                );
+            }
+            if label.contains("Quick Smart Scan (warm)") {
+                assert!(
+                    resp.duration_ms < 1500,
+                    "Quick Smart Scan warm exceeded 1500 ms target: {} ms",
+                    resp.duration_ms
+                );
+            }
+        }
+
+        // Per-target breakdown for diagnosing any slow rule directories
+        let (rs, _) = load_active_rule_set(&cfg).unwrap();
+        let ctx = adapter.build_token_context(None);
+        let targets = expand_rule_targets(&rs.rules, &ctx, TargetOs::Windows);
+        let mut timings: Vec<(u128, u64, u64, String)> = Vec::new();
+        for t in &targets {
+            let t0 = Instant::now();
+            let opts = TreeOpOptions {
+                cutoff: if t.old_days > 0 {
+                    SystemTime::now().checked_sub(Duration::from_secs(t.old_days as u64 * 86_400))
+                } else {
+                    None
+                },
+                filter: t.filter.clone(),
+                top_only: t.top_only,
+                delete: false,
+                keep_root: true,
+                remove_dirs: false,
+            };
+            let tr = tree_operation(&t.path, &opts, Some(&ctx));
+            let ms = t0.elapsed().as_millis();
+            if ms >= 10 || tr.bytes >= 10 * 1024 * 1024 {
+                timings.push((ms, tr.files, tr.bytes, t.path.to_string_lossy().to_string()));
+            }
+        }
+        timings.sort_by(|a, b| b.0.cmp(&a.0));
+        println!("=== TOP SLOW / LARGE RULE TARGETS (single-thread) ===");
+        for (ms, files, bytes, path) in timings.iter().take(12) {
+            println!(
+                "  {:5} ms | {:7} files | {:8.1} MB | {}",
+                ms,
+                files,
+                *bytes as f64 / (1024.0 * 1024.0),
+                path
+            );
+        }
+
+        println!("=== C. SANDBOX DRY-RUN PARITY, JUNCTION SAFETY & REAL RECYCLE BIN UNDO ===");
+        let sandbox = qa_root.join("sandbox");
+        let cache_dir = sandbox.join("cache_dir");
+        let canary_dir = sandbox.join("external_canary");
+        let residue_dir = sandbox.join("orphan_residue_app");
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::create_dir_all(&canary_dir).unwrap();
+        fs::create_dir_all(&residue_dir).unwrap();
+
+        fs::write(cache_dir.join("a.tmp"), vec![1u8; 4096]).unwrap();
+        fs::write(cache_dir.join("b.tmp"), vec![2u8; 2048]).unwrap();
+        let canary_file = canary_dir.join("precious.docx");
+        fs::write(&canary_file, b"DO_NOT_DELETE_CANARY").unwrap();
+        let junction_path = cache_dir.join("linked_canary");
+        let mk = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junction_path.to_string_lossy(),
+                &canary_dir.to_string_lossy(),
+            ])
+            .output()
+            .expect("create NTFS junction");
+        assert!(mk.status.success(), "mklink /J failed");
+
+        let residue_payload = b"CLEARSPACE_QA_RESIDUE_RESTORE_PAYLOAD_2026";
+        let residue_file = residue_dir.join("settings.dat");
+        fs::write(&residue_file, residue_payload).unwrap();
+
+        let items = vec![
+            ScanItem {
+                id: "qa_cache".to_string(),
+                app: "QACache".to_string(),
+                desc: "Sandbox cache".to_string(),
+                path: cache_dir.to_string_lossy().to_string(),
+                bytes: 6144,
+                files: 2,
+                action: CleanAction::Clear,
+                engine: ScanEngine::Junk,
+                ..ScanItem::default()
+            },
+            ScanItem {
+                id: "qa_residue".to_string(),
+                app: "QAResidue".to_string(),
+                desc: "Sandbox residue folder".to_string(),
+                path: residue_dir.to_string_lossy().to_string(),
+                bytes: residue_payload.len() as u64,
+                files: 1,
+                action: CleanAction::Folder,
+                engine: ScanEngine::Residue,
+                ..ScanItem::default()
+            },
+        ];
+
+        let dry = run_execute_plan(
+            &adapter,
+            &cfg,
+            &ExecutePlanRequest {
+                items: items.clone(),
+                dry_run: true,
+            },
+            &|_| {},
+        )
+        .unwrap();
+        assert!(dry.dry_run);
+        assert_eq!(dry.total_freed_bytes, 6144 + residue_payload.len() as u64);
+        assert!(cache_dir.join("a.tmp").exists());
+        assert!(residue_file.exists());
+        assert!(canary_file.exists());
+
+        let exec = run_execute_plan(
+            &adapter,
+            &cfg,
+            &ExecutePlanRequest {
+                items,
+                dry_run: false,
+            },
+            &|_| {},
+        )
+        .unwrap();
+        assert!(!exec.dry_run);
+        assert_eq!(
+            exec.total_freed_bytes, dry.total_freed_bytes,
+            "Dry-Run and Execute freed bytes MUST match exactly"
+        );
+        assert_eq!(exec.undoable_count, 1);
+        assert!(!cache_dir.join("a.tmp").exists());
+        assert!(junction_path.symlink_metadata().is_err(), "junction entry must be removed");
+        assert!(canary_file.exists(), "external canary MUST survive");
+        assert_eq!(fs::read(&canary_file).unwrap(), b"DO_NOT_DELETE_CANARY");
+        assert!(!residue_dir.exists(), "residue folder must be moved to Recycle Bin");
+
+        let sid = exec.session_id.expect("undo session id must be created");
+        let undo_report = restore_undo_session(&adapter, &cfg, &sid).unwrap();
+        assert_eq!(undo_report.restored, 1, "expected 1 restored item: {:?}", undo_report);
+        assert_eq!(undo_report.failed, 0, "expected 0 undo failures: {:?}", undo_report);
+        assert!(residue_file.exists(), "restored residue file must exist");
+        assert_eq!(fs::read(&residue_file).unwrap(), residue_payload);
+        println!(
+            "PASS: Sandbox dry_bytes={} exec_bytes={} restored={} failed={} canary_intact=true",
+            dry.total_freed_bytes, exec.total_freed_bytes, undo_report.restored, undo_report.failed
+        );
+
+        let _ = tree_operation(
+            &qa_root,
+            &TreeOpOptions {
+                delete: true,
+                keep_root: false,
+                remove_dirs: true,
+                ..TreeOpOptions::default()
+            },
+            None,
+        );
     }
 }

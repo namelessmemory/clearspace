@@ -131,7 +131,7 @@ pub fn measure_dir_bytes_readonly(path: &Path) -> u64 {
         };
         for entry in entries.flatten() {
             let p = entry.path();
-            let meta = match fs::symlink_metadata(&p) {
+            let meta = match entry.metadata() {
                 Ok(m) => m,
                 Err(_) => continue,
             };
@@ -164,7 +164,7 @@ pub fn dir_age_days_top_level(path: &Path) -> (i32, i64) {
     if root_meta.is_dir() {
         if let Ok(rd) = fs::read_dir(path) {
             for entry in rd.flatten() {
-                let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+                let Ok(meta) = entry.metadata() else {
                     continue;
                 };
                 if let Ok(mtime) = meta.modified() {
@@ -201,7 +201,7 @@ pub fn list_top_non_reparse_dirs(base: &Path) -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
     for entry in rd.flatten() {
         let p = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&p) else {
+        let Ok(meta) = entry.metadata() else {
             continue;
         };
         if is_metadata_reparse(&meta) || !meta.is_dir() {
@@ -282,7 +282,7 @@ pub fn clear_dir_contents_non_reparse(dir: &Path) -> (u64, u64, u64) {
                 }
             };
             let p = entry.path();
-            let meta = match fs::symlink_metadata(&p) {
+            let meta = match entry.metadata() {
                 Ok(m) => m,
                 Err(_) => {
                     failed += 1;

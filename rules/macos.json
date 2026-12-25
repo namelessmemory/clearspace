@@ -2,7 +2,8 @@
   "version": 2,
   "os": "macos",
   "dynamic_skip_apps": [
-    "com.apple.safari", "google", "microsoft edge", "bravesoftware", "firefox",
+    "com.apple.safari", "google", "microsoft edge", "bravesoftware", "vivaldi",
+    "com.operasoftware.opera", "firefox", "code", "discord", "com.spotify.client",
     "com.apple.dt.xcode", "homebrew", "cocoapods"
   ],
   "rules": [
@@ -43,13 +44,68 @@
       "items": [{ "type": "path", "path": "{LIB_CACHES}/BraveSoftware/Brave-Browser" }]
     },
     {
+      "key": "mac_vivaldi",
+      "app": "Vivaldi",
+      "desc": "Web cache",
+      "kind": "SafeCache",
+      "admin": false,
+      "impact": "Web assets reload on next visit; login sessions stay intact.",
+      "items": [{ "type": "path", "path": "{LIB_CACHES}/Vivaldi" }]
+    },
+    {
+      "key": "mac_opera",
+      "app": "Opera",
+      "desc": "Web cache",
+      "kind": "SafeCache",
+      "admin": false,
+      "impact": "Web assets reload on next visit; login sessions stay intact.",
+      "items": [{ "type": "path", "path": "{LIB_CACHES}/com.operasoftware.Opera" }]
+    },
+    {
       "key": "mac_firefox",
       "app": "Firefox",
       "desc": "Web cache",
       "kind": "SafeCache",
       "admin": false,
       "impact": "Web assets reload on next visit; login sessions stay intact.",
-      "items": [{ "type": "path", "path": "{LIB_CACHES}/Firefox/Profiles" }]
+      "items": [{ "type": "firefox", "path": "{LIB_CACHES}/Firefox/Profiles" }]
+    },
+    {
+      "key": "mac_vscode",
+      "app": "VS Code",
+      "desc": "Cache and logs",
+      "kind": "SafeCache",
+      "admin": false,
+      "impact": "Settings, extensions, and projects remain untouched.",
+      "items": [
+        { "type": "path", "path": "{LIB_APP_SUPPORT}/Code/Cache" },
+        { "type": "path", "path": "{LIB_APP_SUPPORT}/Code/CachedData" },
+        { "type": "path", "path": "{LIB_APP_SUPPORT}/Code/Code Cache" },
+        { "type": "path", "path": "{LIB_APP_SUPPORT}/Code/GPUCache" },
+        { "type": "path", "path": "{LIB_APP_SUPPORT}/Code/logs" }
+      ]
+    },
+    {
+      "key": "mac_discord",
+      "app": "Discord",
+      "desc": "Media and shader cache",
+      "kind": "SafeCache",
+      "admin": false,
+      "impact": "Images and emojis re-download automatically; messages are safe.",
+      "items": [
+        { "type": "path", "path": "{LIB_APP_SUPPORT}/discord/Cache" },
+        { "type": "path", "path": "{LIB_APP_SUPPORT}/discord/Code Cache" },
+        { "type": "path", "path": "{LIB_APP_SUPPORT}/discord/GPUCache" }
+      ]
+    },
+    {
+      "key": "mac_spotify",
+      "app": "Spotify",
+      "desc": "Offline music cache",
+      "kind": "Rebuildable",
+      "admin": false,
+      "impact": "Buffered/offline songs will need to re-download.",
+      "items": [{ "type": "path", "path": "{LIB_CACHES}/com.spotify.client/Data" }]
     },
     {
       "key": "mac_logs",
@@ -60,7 +116,7 @@
       "impact": "Removes diagnostic logs and old crash reports safely.",
       "items": [
         { "type": "path", "path": "{LIB_LOGS}/DiagnosticReports" },
-        { "type": "path", "path": "{HOME}/Library/Application Support/CrashReporter" }
+        { "type": "path", "path": "{LIB_APP_SUPPORT}/CrashReporter" }
       ]
     },
     {

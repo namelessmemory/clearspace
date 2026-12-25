@@ -194,7 +194,10 @@ pub fn parse_service_image_path(
 
     if let Some(rest) = pn.strip_prefix(r"\??\") {
         pn = rest.to_string();
-    } else if pn.len() >= 12 && pn[..12].eq_ignore_ascii_case(r"\SystemRoot\") {
+    } else if pn
+        .get(..12)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"\SystemRoot\"))
+    {
         let sr = system_root.trim_end_matches(['\\', '/']);
         pn = format!(r"{}\{}", sr, &pn[12..]);
     } else if pn.to_ascii_lowercase().starts_with(r"\device\") || pn.starts_with('\\') {
@@ -219,7 +222,9 @@ pub fn resolve_muicache_path(value_name: &str) -> String {
         .len()
         .checked_sub(".FriendlyAppName".len())
         .and_then(|i| {
-            if s[i..].eq_ignore_ascii_case(".FriendlyAppName") {
+            if s.get(i..)
+                .is_some_and(|suf| suf.eq_ignore_ascii_case(".FriendlyAppName"))
+            {
                 Some(&s[..i])
             } else {
                 None
@@ -230,7 +235,9 @@ pub fn resolve_muicache_path(value_name: &str) -> String {
         .len()
         .checked_sub(".ApplicationCompany".len())
         .and_then(|i| {
-            if s[i..].eq_ignore_ascii_case(".ApplicationCompany") {
+            if s.get(i..)
+                .is_some_and(|suf| suf.eq_ignore_ascii_case(".ApplicationCompany"))
+            {
                 Some(&s[..i])
             } else {
                 None
@@ -506,6 +513,7 @@ pub const FOLDER_PROTECT: &[&str] = &[
     "users", "system32", "syswow64", "winsxs", "fonts", "applemobiledevicesupport", "bonjour",
     "assembly", "toastnotificationmanagercompat", "boostinterprocess", "muicache", "webcache",
     "publishers", "virtualstore", "backup", "placeholdertilelogofolder",
+    "wsl", "docker", "dockerdesktop",
 ];
 
 /// Ecosystem alias groups: while any host keyword is installed, aliases are protected.

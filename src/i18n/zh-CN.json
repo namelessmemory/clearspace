@@ -92,7 +92,7 @@
   "card.btnIgnore": "忽略不再询问",
   "card.btnSkipRest": "跳过其余并开始",
   "card.ignoreSuccess": "已记录忽略规则，残留目录按指纹记忆，内容变化后会自动重新提醒。",
-  "drawer.title": "Dry-Run 预览抽屉",
+  "drawer.title": "清理预览清单",
   "drawer.titleDry": "模拟预览清单（不会删除任何文件）",
   "drawer.subtitle": "共 {count} 项 · 预计释放 {size}（与实际执行共用同一遍历与安全守卫）",
   "drawer.parityBadge": "扫描与执行同源校验",

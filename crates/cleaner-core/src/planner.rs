@@ -302,7 +302,7 @@ fn detect_running_app_warnings(running_apps: &[String], auto_safe: &[ScanItem]) 
 fn is_sensitive_app_cache_key(group_key: &str) -> bool {
     matches!(
         group_key,
-        "teams" | "win_teams" | "spotify" | "win_spotify"
+        "teams" | "win_teams" | "spotify" | "win_spotify" | "mac_spotify"
     )
 }
 
@@ -311,7 +311,7 @@ fn heavy_cache_warning(group_key: &str) -> Option<String> {
         "teams" | "win_teams" => {
             Some("Cleaning Teams cache may require signing back into Teams.".to_string())
         }
-        "spotify" | "win_spotify" => {
+        "spotify" | "win_spotify" | "mac_spotify" => {
             Some("Buffered/offline Spotify songs will need to re-download.".to_string())
         }
         "huggingface" | "dev_huggingface" => {

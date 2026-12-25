@@ -12,8 +12,26 @@ use std::path::{Path, PathBuf};
 /// Valid rule schema version supported by this engine.
 pub const SUPPORTED_RULE_SCHEMA_VERSION: u32 = 2;
 
-const VALID_RULE_KINDS: &[&str] = &["SafeCache", "Rebuildable"];
+const VALID_RULE_KINDS: &[&str] = &["SafeCache", "Rebuildable", "Expired"];
 const VALID_ITEM_TYPES: &[&str] = &["path", "chromium", "firefox", "jetbrains"];
+
+/// Supported portable path tokens across Windows and macOS rule packs.
+pub const KNOWN_RULE_TOKENS: &[&str] = &[
+    "{LOCAL}",
+    "{ROAMING}",
+    "{PROFILE}",
+    "{WIN}",
+    "{PROGRAMDATA}",
+    "{PF}",
+    "{PF86}",
+    "{DOCS}",
+    "{TEMP}",
+    "{HOME}",
+    "{LIB_CACHES}",
+    "{LIB_LOGS}",
+    "{LIB_APP_SUPPORT}",
+    "{LIB_PREFS}",
+];
 
 const CHROMIUM_BASE_CACHES: &[&str] = &["ShaderCache", "GrShaderCache", "GraphiteDawnCache"];
 const CHROMIUM_PROFILE_CACHES: &[&str] = &[
@@ -181,6 +199,7 @@ pub struct ExpandedTarget {
     pub filter: Option<String>,
     pub top_only: bool,
     pub whole: bool,
+    pub old_days: u32,
 }
 
 /// Expands portable tokens in `template` using `ctx` for `target_os`.
@@ -192,25 +211,8 @@ pub fn expand_tokens(template: &str, ctx: &TokenContext, target_os: TargetOs) ->
         return None;
     }
 
-    let known_tokens = [
-        "{LOCAL}",
-        "{ROAMING}",
-        "{PROFILE}",
-        "{WIN}",
-        "{PROGRAMDATA}",
-        "{PF}",
-        "{PF86}",
-        "{DOCS}",
-        "{TEMP}",
-        "{HOME}",
-        "{LIB_CACHES}",
-        "{LIB_LOGS}",
-        "{LIB_APP_SUPPORT}",
-        "{LIB_PREFS}",
-    ];
-
     let mut out = trimmed.to_string();
-    for tok in known_tokens {
+    for tok in KNOWN_RULE_TOKENS {
         if out.contains(tok) {
             let val = ctx.resolve_token(tok)?;
             out = out.replace(tok, val.trim_end_matches(['\\', '/']));
@@ -237,6 +239,34 @@ pub fn expand_tokens(template: &str, ctx: &TokenContext, target_os: TargetOs) ->
     Some(PathBuf::from(normalized))
 }
 
+fn validate_path_tokens(rule_key: &str, raw_path: &str) -> Result<(), RuleError> {
+    let mut rest = raw_path;
+    while let Some(open) = rest.find('{') {
+        let after_open = &rest[open..];
+        let Some(close) = after_open.find('}') else {
+            return Err(RuleError::InvalidSchema(format!(
+                "rule '{}' has unclosed token placeholder in path '{}'",
+                rule_key, raw_path
+            )));
+        };
+        let token = &after_open[..=close];
+        if !KNOWN_RULE_TOKENS.contains(&token) {
+            return Err(RuleError::InvalidSchema(format!(
+                "rule '{}' uses unknown token '{}' in path '{}'",
+                rule_key, token, raw_path
+            )));
+        }
+        rest = &after_open[close + 1..];
+    }
+    if rest.contains('}') {
+        return Err(RuleError::InvalidSchema(format!(
+            "rule '{}' has unmatched '}}' in path '{}'",
+            rule_key, raw_path
+        )));
+    }
+    Ok(())
+}
+
 /// Validates a parsed `RulePack` against schema v2 and kernel safety invariants.
 pub fn validate_rule_pack(pack: &RulePack) -> Result<(), RuleError> {
     if pack.version != SUPPORTED_RULE_SCHEMA_VERSION {
@@ -247,6 +277,7 @@ pub fn validate_rule_pack(pack: &RulePack) -> Result<(), RuleError> {
     }
 
     let mut seen_keys = HashSet::new();
+    let mut seen_items = HashSet::new();
     for rule in &pack.rules {
         let key = rule.key.trim();
         if key.is_empty() {
@@ -294,9 +325,40 @@ pub fn validate_rule_pack(pack: &RulePack) -> Result<(), RuleError> {
                     key
                 )));
             }
+            validate_path_tokens(key, &item.path)?;
+            if rule.kind == "Expired" && (item.old_days == 0 || item.whole) {
+                return Err(RuleError::InvalidSchema(format!(
+                    "rule '{}' with kind 'Expired' requires old_days > 0 and whole == false",
+                    key
+                )));
+            }
+            if item.old_days > 0 && item.whole {
+                return Err(RuleError::InvalidSchema(format!(
+                    "rule '{}' cannot combine old_days > 0 with whole == true",
+                    key
+                )));
+            }
             if is_kernel_protected_str(&item.path) {
                 return Err(RuleError::InvalidSchema(format!(
                     "rule '{}' targets kernel-protected path '{}'",
+                    key, item.path
+                )));
+            }
+            let dedup_key = (
+                item_type,
+                item.path.trim().to_ascii_lowercase().replace('\\', "/"),
+                item.filter
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase(),
+                item.top_only,
+                item.whole,
+                item.old_days,
+            );
+            if !seen_items.insert(dedup_key) {
+                return Err(RuleError::InvalidSchema(format!(
+                    "rule '{}' contains duplicate item '{}'",
                     key, item.path
                 )));
             }
@@ -415,18 +477,31 @@ fn join_rel(base: &Path, rel: &str) -> PathBuf {
     p
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_if_safe(
     out: &mut Vec<ExpandedTarget>,
+    seen: &mut HashSet<(String, String, bool, bool, u32)>,
     rule: &RuleEntry,
     evidence_kind: EvidenceKind,
     path: PathBuf,
     filter: Option<String>,
     top_only: bool,
     whole: bool,
+    old_days: u32,
     ctx: &TokenContext,
 ) {
     let s = path.to_string_lossy();
     if !is_path_guard_safe_str(&s, Some(ctx)) || is_kernel_protected_str(&s) {
+        return;
+    }
+    let dedup_key = (
+        s.to_ascii_lowercase().replace('\\', "/"),
+        filter.as_deref().unwrap_or("").trim().to_ascii_lowercase(),
+        top_only,
+        whole,
+        old_days,
+    );
+    if !seen.insert(dedup_key) {
         return;
     }
     out.push(ExpandedTarget {
@@ -440,6 +515,7 @@ fn push_if_safe(
         filter,
         top_only,
         whole,
+        old_days,
     });
 }
 
@@ -453,9 +529,11 @@ pub fn expand_rule_targets(
     target_os: TargetOs,
 ) -> Vec<ExpandedTarget> {
     let mut out = Vec::new();
+    let mut seen = HashSet::new();
 
     for rule in rules {
         let evidence_kind = match rule.kind.as_str() {
+            "Expired" => EvidenceKind::Expired,
             "SafeCache" => EvidenceKind::SafeCache,
             _ => EvidenceKind::Rebuildable,
         };
@@ -473,7 +551,7 @@ pub fn expand_rule_targets(
                     }
                     for rel in CHROMIUM_BASE_CACHES {
                         let p = join_rel(&base_path, rel);
-                        push_if_safe(&mut out, rule, evidence_kind, p, None, false, false, ctx);
+                        push_if_safe(&mut out, &mut seen, rule, evidence_kind, p, None, false, false, 0, ctx);
                     }
                     for (name, profile_dir) in list_non_reparse_subdirs(&base_path) {
                         if !is_chromium_profile_dir(&name) {
@@ -481,7 +559,7 @@ pub fn expand_rule_targets(
                         }
                         for rel in CHROMIUM_PROFILE_CACHES {
                             let p = join_rel(&profile_dir, rel);
-                            push_if_safe(&mut out, rule, evidence_kind, p, None, false, false, ctx);
+                            push_if_safe(&mut out, &mut seen, rule, evidence_kind, p, None, false, false, 0, ctx);
                         }
                     }
                 }
@@ -492,7 +570,7 @@ pub fn expand_rule_targets(
                     for (_name, profile_dir) in list_non_reparse_subdirs(&base_path) {
                         for rel in FIREFOX_PROFILE_CACHES {
                             let p = join_rel(&profile_dir, rel);
-                            push_if_safe(&mut out, rule, evidence_kind, p, None, false, false, ctx);
+                            push_if_safe(&mut out, &mut seen, rule, evidence_kind, p, None, false, false, 0, ctx);
                         }
                     }
                 }
@@ -505,12 +583,14 @@ pub fn expand_rule_targets(
                         if matches!(is_symlink_or_reparse(&caches), Ok(false)) && caches.is_dir() {
                             push_if_safe(
                                 &mut out,
+                                &mut seen,
                                 rule,
                                 evidence_kind,
                                 caches,
                                 None,
                                 false,
                                 false,
+                                0,
                                 ctx,
                             );
                         }
@@ -519,12 +599,14 @@ pub fn expand_rule_targets(
                 _ => {
                     push_if_safe(
                         &mut out,
+                        &mut seen,
                         rule,
                         evidence_kind,
                         base_path,
                         item.filter.clone(),
                         item.top_only,
                         item.whole,
+                        item.old_days,
                         ctx,
                     );
                 }

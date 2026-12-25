@@ -425,15 +425,20 @@ fn collect_task_files(root: &Path, dir: &Path, out: &mut Vec<(String, String, Pa
     let Ok(rd) = fs::read_dir(dir) else {
         return;
     };
+    let at_root = dir == root;
     for entry in rd.flatten() {
         let p = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&p) else {
+        let Ok(meta) = entry.metadata() else {
             continue;
         };
         if is_metadata_reparse(&meta) {
             continue;
         }
         if meta.is_dir() {
+            // Skip Windows built-in `\Microsoft\` task subtree before recursing.
+            if at_root && entry.file_name().to_string_lossy().eq_ignore_ascii_case("microsoft") {
+                continue;
+            }
             collect_task_files(root, &p, out);
             continue;
         }
@@ -565,6 +570,39 @@ fn is_drive_root_present(path: &str) -> bool {
 fn has_live_prefix(folder: &str, live_paths: &[String]) -> bool {
     let f = format!(r"{}\", folder.trim().trim_end_matches('\\').to_lowercase());
     live_paths.iter().any(|p| p.starts_with(&f))
+}
+
+fn enumerate_process_names_only() -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut names = Vec::new();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return names;
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+
+        if Process32FirstW(snap, &mut entry) != 0 {
+            loop {
+                let raw_name = utf16_buf_to_string(&entry.szExeFile);
+                let name = raw_name
+                    .strip_suffix(".exe")
+                    .or_else(|| raw_name.strip_suffix(".EXE"))
+                    .unwrap_or(&raw_name)
+                    .to_string();
+                if !name.is_empty() && seen.insert(name.to_ascii_lowercase()) {
+                    names.push(name);
+                }
+                if Process32NextW(snap, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+    }
+    names.sort_by_key(|a| a.to_ascii_lowercase());
+    names
 }
 
 fn enumerate_processes_raw() -> Vec<(String, Option<PathBuf>)> {
@@ -995,16 +1033,7 @@ impl PlatformAdapter for WindowsAdapter {
     }
 
     fn running_app_names(&self) -> Vec<String> {
-        let mut seen = HashSet::new();
-        let mut names = Vec::new();
-        for (name, _) in enumerate_processes_raw() {
-            let lower = name.to_ascii_lowercase();
-            if seen.insert(lower) {
-                names.push(name);
-            }
-        }
-        names.sort_by_key(|a| a.to_ascii_lowercase());
-        names
+        enumerate_process_names_only()
     }
 
     fn running_process_paths(&self) -> Vec<PathBuf> {
@@ -1507,8 +1536,21 @@ impl PlatformAdapter for WindowsAdapter {
             });
         }
 
-        // Orphan top-level folders
+        // Orphan top-level folders (filter age/linkage before walking, then measure in parallel)
         if opts.include_files {
+            struct FolderCandidate {
+                leaf: String,
+                dir_path: PathBuf,
+                full_str: String,
+                needs_admin: bool,
+                under_pf: bool,
+                linked: bool,
+                live_refs: bool,
+                age_days: i32,
+                last_write_ticks: i64,
+                evidence: String,
+            }
+
             let folder_roots: Vec<(Option<&str>, bool, bool)> = vec![
                 (ctx.local.as_deref(), false, false),
                 (ctx.roaming.as_deref(), false, false),
@@ -1517,6 +1559,8 @@ impl PlatformAdapter for WindowsAdapter {
                 (ctx.pf86.as_deref(), true, true),
             ];
             let mut seen_bases = HashSet::new();
+            let mut candidates: Vec<FolderCandidate> = Vec::new();
+
             for (opt_base, needs_admin, under_pf) in folder_roots {
                 let Some(base_str) = opt_base else {
                     continue;
@@ -1543,20 +1587,18 @@ impl PlatformAdapter for WindowsAdapter {
                         continue;
                     }
 
-                    let tr = tree_operation(&dir_path, &TreeOpOptions::default(), Some(&ctx));
-                    if tr.files == 0 {
+                    // Check linkage and age BEFORE walking the full directory tree.
+                    let linked = matcher.is_linked_to_dead_entry(&full_str);
+                    let (age_days, last_write_ticks) = dir_age_days_top_level(&dir_path);
+                    if !linked && age_days >= 0 && age_days < 30 {
                         continue;
                     }
-                    let linked = matcher.is_linked_to_dead_entry(&full_str);
+
                     let live_refs = if linked {
                         has_live_prefix(&full_str, &live_paths)
                     } else {
                         false
                     };
-                    let (age_days, last_write_ticks) = dir_age_days_top_level(&dir_path);
-                    if !linked && age_days >= 0 && age_days < 30 {
-                        continue;
-                    }
                     let evidence = if linked {
                         "Dead uninstall entry points inside this folder".to_string()
                     } else if matcher.matches_dead_name(&leaf) {
@@ -1565,32 +1607,88 @@ impl PlatformAdapter for WindowsAdapter {
                         "Folder name does not match any installed app".to_string()
                     };
 
-                    items.push(ScanItem {
-                        id: format!("win_folder:{}", full_str.to_lowercase()),
-                        app: leaf.clone(),
-                        category: "ResidueFolder".to_string(),
-                        group_key: format!("folder:{}", leaf.to_lowercase()),
-                        desc: format!("Suspect residue folder: {}", leaf),
-                        path: full_str,
-                        bytes: tr.bytes,
-                        files: tr.files,
+                    candidates.push(FolderCandidate {
+                        leaf,
+                        dir_path,
+                        full_str,
+                        needs_admin,
+                        under_pf,
+                        linked,
+                        live_refs,
                         age_days,
                         last_write_ticks,
-                        needs_admin,
-                        evidence_kind: if linked {
-                            EvidenceKind::PathLinked
-                        } else {
-                            EvidenceKind::NameOnly
-                        },
                         evidence,
-                        impact: "Moves this folder to Recycle Bin (restorable).".to_string(),
-                        action: CleanAction::Folder,
-                        tier: CleanTier::PromptCard,
-                        engine: ScanEngine::Residue,
-                        under_program_files: under_pf,
-                        live_refs,
-                        ..ScanItem::default()
                     });
+                }
+            }
+
+            if !candidates.is_empty() {
+                let total_cand = candidates.len();
+                let workers = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+                    .clamp(1, 8)
+                    .min(total_cand);
+                let next_idx = std::sync::atomic::AtomicUsize::new(0);
+                let results = std::sync::Mutex::new(Vec::<(usize, Option<ScanItem>)>::with_capacity(
+                    total_cand,
+                ));
+
+                std::thread::scope(|s| {
+                    for _ in 0..workers {
+                        s.spawn(|| loop {
+                            let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if idx >= total_cand {
+                                break;
+                            }
+                            let cand = &candidates[idx];
+                            let tr = tree_operation(
+                                &cand.dir_path,
+                                &TreeOpOptions::default(),
+                                Some(&ctx),
+                            );
+                            let item = if tr.files > 0 {
+                                Some(ScanItem {
+                                    id: format!("win_folder:{}", cand.full_str.to_lowercase()),
+                                    app: cand.leaf.clone(),
+                                    category: "ResidueFolder".to_string(),
+                                    group_key: format!("folder:{}", cand.leaf.to_lowercase()),
+                                    desc: format!("Suspect residue folder: {}", cand.leaf),
+                                    path: cand.full_str.clone(),
+                                    bytes: tr.bytes,
+                                    files: tr.files,
+                                    age_days: cand.age_days,
+                                    last_write_ticks: cand.last_write_ticks,
+                                    needs_admin: cand.needs_admin,
+                                    evidence_kind: if cand.linked {
+                                        EvidenceKind::PathLinked
+                                    } else {
+                                        EvidenceKind::NameOnly
+                                    },
+                                    evidence: cand.evidence.clone(),
+                                    impact: "Moves this folder to Recycle Bin (restorable)."
+                                        .to_string(),
+                                    action: CleanAction::Folder,
+                                    tier: CleanTier::PromptCard,
+                                    engine: ScanEngine::Residue,
+                                    under_program_files: cand.under_pf,
+                                    live_refs: cand.live_refs,
+                                    ..ScanItem::default()
+                                })
+                            } else {
+                                None
+                            };
+                            results.lock().unwrap().push((idx, item));
+                        });
+                    }
+                });
+
+                let mut collected = results.into_inner().unwrap();
+                collected.sort_by_key(|(idx, _)| *idx);
+                for (_, item) in collected {
+                    if let Some(it) = item {
+                        items.push(it);
+                    }
                 }
             }
         }
