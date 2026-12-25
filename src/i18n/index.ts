@@ -15,6 +15,16 @@ export const messages: Record<Locale, Record<MessageKey, string>> = {
   "en-US": enUS,
 };
 
-export function t(locale: Locale, key: MessageKey): string {
-  return messages[locale][key];
+export function t(
+  locale: Locale,
+  key: MessageKey,
+  params?: Record<string, string | number>,
+): string {
+  const template = messages[locale][key];
+  if (!params) return template;
+  return template.replace(/\{(\w+)\}/g, (match, name: string) => {
+    return Object.prototype.hasOwnProperty.call(params, name)
+      ? String(params[name])
+      : match;
+  });
 }
