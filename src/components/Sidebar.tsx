@@ -16,6 +16,7 @@ interface SidebarProps {
   locale: Locale;
   theme: ThemeMode;
   activeTab: NavTab;
+  appVersion: string;
   undoCount: number;
   residueCount: number;
   onSelectTab: (tab: NavTab) => void;
@@ -27,6 +28,7 @@ export function Sidebar({
   locale,
   theme,
   activeTab,
+  appVersion,
   undoCount,
   residueCount,
   onSelectTab,
@@ -128,6 +130,7 @@ export function Sidebar({
             <span>{t(locale, "lang.toggle")}</span>
           </button>
         </div>
+        <div className="sidebar-version mono">v{appVersion}</div>
       </div>
     </aside>
   );

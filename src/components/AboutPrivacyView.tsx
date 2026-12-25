@@ -4,12 +4,14 @@ import { FolderOpenIcon, ShieldIcon } from "./Icons";
 
 interface AboutPrivacyViewProps {
   locale: Locale;
+  appVersion: string;
   diagnostics: AppDiagnostics | null;
   onOpenDataDir: (path: string) => void;
 }
 
 export function AboutPrivacyView({
   locale,
+  appVersion,
   diagnostics,
   onOpenDataDir,
 }: AboutPrivacyViewProps) {
@@ -47,6 +49,7 @@ export function AboutPrivacyView({
         <div>
           <h2>{t(locale, "about.title")}</h2>
         </div>
+        <span className="pill pill-accent mono">v{appVersion}</span>
       </div>
 
       <section className="pledge-card">
@@ -88,7 +91,7 @@ export function AboutPrivacyView({
           <dl className="diag-grid" style={{ margin: 0 }}>
             <div className="diag-box">
               <dt>{t(locale, "about.diagVersion")}</dt>
-              <dd className="mono">{diagnostics.appVersion}</dd>
+              <dd className="mono">v{diagnostics.appVersion}</dd>
             </div>
             <div className="diag-box">
               <dt>{t(locale, "about.diagOs")}</dt>

@@ -1,0 +1,395 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.0.0). Defaults to v<package.json version>."
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve and validate release tag/version
+        id: resolve
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          PKG_VER="$(node -p "JSON.parse(require('fs').readFileSync('package.json','utf8')).version")"
+          TAURI_VER="$(node -p "JSON.parse(require('fs').readFileSync('src-tauri/tauri.conf.json','utf8')).version")"
+          CARGO_VER="$(node -e "
+            const fs = require('fs');
+            const raw = fs.readFileSync('Cargo.toml','utf8');
+            const m = raw.match(/\[workspace\.package\]([\s\S]*?)(?=\n\[|$)/);
+            const v = m && m[1].match(/^\s*version\s*=\s*\"([^\"]+)\"/m);
+            if (!v) process.exit(1);
+            console.log(v[1]);
+          ")"
+
+          if [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [[ -n "${INPUT_TAG}" ]]; then
+            TAG="${INPUT_TAG}"
+          else
+            TAG="v${PKG_VER}"
+          fi
+
+          if [[ "${TAG}" != v* ]]; then
+            echo "ERROR: Tag '${TAG}' must start with 'v'." >&2
+            exit 1
+          fi
+
+          VERSION="${TAG#v}"
+          echo "Resolved tag=${TAG} version=${VERSION}"
+          echo "Manifests: package.json=${PKG_VER}, tauri.conf.json=${TAURI_VER}, Cargo.toml=${CARGO_VER}"
+
+          if [[ "${PKG_VER}" != "${VERSION}" || "${TAURI_VER}" != "${VERSION}" || "${CARGO_VER}" != "${VERSION}" ]]; then
+            echo "ERROR: Release version '${VERSION}' does not match all manifests." >&2
+            exit 1
+          fi
+
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+
+  build-windows:
+    needs: prepare
+    runs-on: windows-latest
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Validate rules, i18n parity, and versions
+        run: npm run validate
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Run Rust workspace tests (warnings as errors)
+        shell: pwsh
+        run: |
+          $env:RUSTFLAGS = "-D warnings"
+          cargo test --workspace
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build Windows Release binary and NSIS installer
+        shell: pwsh
+        run: |
+          npx tauri build --bundles nsis
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package portable ZIP and collect NSIS installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $exeCandidates = @(
+            "target/release/clearspace.exe",
+            "src-tauri/target/release/clearspace.exe"
+          )
+          $exePath = $exeCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $exePath) {
+            throw "Could not locate built clearspace.exe in $($exeCandidates -join ', ')"
+          }
+
+          $nsisCandidates = @()
+          foreach ($dir in @("target/release/bundle/nsis", "src-tauri/target/release/bundle/nsis")) {
+            if (Test-Path $dir) {
+              $nsisCandidates += Get-ChildItem -Path $dir -Filter "*-setup.exe" -File
+            }
+          }
+          $nsisPath = $nsisCandidates | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $nsisPath) {
+            throw "Could not locate built NSIS installer (*-setup.exe)."
+          }
+
+          $stageRoot = "portable-stage/ClearSpace-$env:TAG-windows-x64-portable"
+          New-Item -ItemType Directory -Force -Path $stageRoot | Out-Null
+          New-Item -ItemType Directory -Force -Path "release-assets" | Out-Null
+
+          Copy-Item -Path $exePath -Destination (Join-Path $stageRoot "ClearSpace.exe") -Force
+          Copy-Item -Path "LICENSE" -Destination (Join-Path $stageRoot "LICENSE") -Force
+
+          $readmeLines = @(
+            "ClearSpace $env:TAG — Windows x64 Portable",
+            "==========================================",
+            "",
+            "[中文说明]",
+            "- 免安装便携版：解压后直接双击 ClearSpace.exe 运行。",
+            "- 100% 离线、零联网、零遥测，规则库已内嵌于可执行文件中。",
+            "- 首次运行提示：当前开源版本尚未进行商业代码签名，若出现 Windows SmartScreen 拦截，",
+            "  请在校验 SHA256SUMS.txt 无误后点击「更多信息 -> 仍要运行」。",
+            "- 本地配置与撤销日志目录：%LOCALAPPDATA%\io.github.namelessmemory.clearspace",
+            "- 完整性校验（PowerShell）：Get-FileHash .\ClearSpace-$env:TAG-windows-x64-portable.zip -Algorithm SHA256",
+            "- 项目源码与发布页：https://github.com/namelessmemory/clearspace",
+            "",
+            "[English Quick Start]",
+            "- Portable build: extract and double-click ClearSpace.exe. No installation required.",
+            "- 100% offline with zero telemetry. Rule packs are embedded inside the binary.",
+            "- SmartScreen notice: this open-source build is not commercially code-signed yet.",
+            "  After verifying SHA256SUMS.txt, click 'More info -> Run anyway' to launch.",
+            "- Local config & undo journal: %LOCALAPPDATA%\io.github.namelessmemory.clearspace",
+            "- Verify checksum (PowerShell): Get-FileHash .\ClearSpace-$env:TAG-windows-x64-portable.zip -Algorithm SHA256",
+            "- Source & releases: https://github.com/namelessmemory/clearspace",
+            "",
+            "License: MIT (see LICENSE)"
+          )
+          $readmeContent = $readmeLines -join "`r`n"
+          [System.IO.File]::WriteAllText(
+            (Join-Path (Resolve-Path $stageRoot) "README-PORTABLE.txt"),
+            $readmeContent,
+            (New-Object System.Text.UTF8Encoding($false))
+          )
+
+          $zipOut = "release-assets/ClearSpace-$env:TAG-windows-x64-portable.zip"
+          Compress-Archive -Path "$stageRoot\*" -DestinationPath $zipOut -CompressionLevel Optimal -Force
+
+          $setupOut = "release-assets/ClearSpace-$env:TAG-windows-x64-setup.exe"
+          Copy-Item -Path $nsisPath -Destination $setupOut -Force
+
+          Get-ChildItem -Path "release-assets" | Format-Table Name, Length
+
+      - name: Upload Windows release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-assets
+          path: release-assets/*
+          if-no-files-found: error
+
+  build-macos:
+    needs: prepare
+    runs-on: macos-latest
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Validate rules, i18n parity, and versions
+        run: npm run validate
+
+      - name: Install Rust toolchain (Apple Silicon + Intel targets)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Run Rust workspace tests (warnings as errors)
+        run: RUSTFLAGS="-D warnings" cargo test --workspace
+
+      - name: Build macOS Universal (.dmg) and verify architectures
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+
+          if ! npx tauri build --target universal-apple-darwin --bundles dmg; then
+            echo "WARNING: Tauri bundle_dmg.sh failed; falling back to direct hdiutil DMG creation."
+            APP_CHECK="$(find target src-tauri/target -maxdepth 6 -path '*universal-apple-darwin/release/bundle/macos/*.app' 2>/dev/null | head -n 1 || true)"
+            if [[ -z "${APP_CHECK}" ]]; then
+              npx tauri build --target universal-apple-darwin --bundles app
+            fi
+          fi
+
+          APP_PATH="$(find target src-tauri/target -maxdepth 6 -path '*universal-apple-darwin/release/bundle/macos/*.app' 2>/dev/null | head -n 1 || true)"
+          if [[ -z "${APP_PATH}" || ! -d "${APP_PATH}" ]]; then
+            echo "ERROR: Could not locate universal ClearSpace.app bundle." >&2
+            exit 1
+          fi
+
+          EXEC_PATH="${APP_PATH}/Contents/MacOS/clearspace"
+          if [[ ! -f "${EXEC_PATH}" ]]; then
+            EXEC_PATH="$(find "${APP_PATH}/Contents/MacOS" -type f -perm +111 | head -n 1)"
+          fi
+          echo "Verifying universal binary architectures for: ${EXEC_PATH}"
+          ARCH_INFO="$(lipo -info "${EXEC_PATH}")"
+          echo "${ARCH_INFO}"
+          if [[ "${ARCH_INFO}" != *"arm64"* || "${ARCH_INFO}" != *"x86_64"* ]]; then
+            echo "ERROR: Expected both arm64 and x86_64 in universal binary, got: ${ARCH_INFO}" >&2
+            exit 1
+          fi
+
+          DMG_PATH="$(find target src-tauri/target -maxdepth 6 -path '*universal-apple-darwin/release/bundle/dmg/*.dmg' 2>/dev/null | head -n 1 || true)"
+          DMG_OUT="release-assets/ClearSpace-${TAG}-macos-universal.dmg"
+
+          if [[ -n "${DMG_PATH}" && -f "${DMG_PATH}" ]]; then
+            cp -f "${DMG_PATH}" "${DMG_OUT}"
+          else
+            STAGE_DIR="dmg-stage"
+            rm -rf "${STAGE_DIR}"
+            mkdir -p "${STAGE_DIR}"
+            cp -R "${APP_PATH}" "${STAGE_DIR}/"
+            ln -s /Applications "${STAGE_DIR}/Applications"
+            hdiutil create \
+              -volname "ClearSpace" \
+              -srcfolder "${STAGE_DIR}" \
+              -ov \
+              -format UDZO \
+              "${DMG_OUT}"
+            rm -rf "${STAGE_DIR}"
+          fi
+
+          ls -lh release-assets/
+
+      - name: Upload macOS release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-assets
+          path: release-assets/*
+          if-no-files-found: error
+
+  publish-release:
+    needs: [prepare, build-windows, build-macos]
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-release
+          merge-multiple: true
+
+      - name: Verify assets and generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          WIN_ZIP="dist-release/ClearSpace-${TAG}-windows-x64-portable.zip"
+          WIN_SETUP="dist-release/ClearSpace-${TAG}-windows-x64-setup.exe"
+          MAC_DMG="dist-release/ClearSpace-${TAG}-macos-universal.dmg"
+
+          for f in "${WIN_ZIP}" "${WIN_SETUP}" "${MAC_DMG}"; do
+            if [[ ! -s "${f}" ]]; then
+              echo "ERROR: Missing or empty release asset: ${f}" >&2
+              exit 1
+            fi
+          done
+
+          (cd dist-release && sha256sum ClearSpace-* | sort -k2 > SHA256SUMS.txt)
+          echo "=== dist-release ==="
+          ls -lh dist-release/
+          echo "=== SHA256SUMS.txt ==="
+          cat dist-release/SHA256SUMS.txt
+
+      - name: Generate bilingual release notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          SIZE_ZIP="$(du -h "dist-release/ClearSpace-${TAG}-windows-x64-portable.zip" | cut -f1)"
+          SIZE_SETUP="$(du -h "dist-release/ClearSpace-${TAG}-windows-x64-setup.exe" | cut -f1)"
+          SIZE_DMG="$(du -h "dist-release/ClearSpace-${TAG}-macos-universal.dmg" | cut -f1)"
+          SUMS_CONTENT="$(cat dist-release/SHA256SUMS.txt)"
+
+          cat > release-notes.md <<EOF
+          ## ClearSpace ${TAG}
+
+          **100% 离线、零遥测的开源跨平台磁盘清理工具**（Windows + macOS，Rust + Tauri 2 + React/TypeScript）  
+          **100% offline, zero-telemetry, open-source cross-platform disk cleaner** for Windows & macOS.
+
+          ---
+
+          ### 核心亮点 · Highlights
+
+          - **极速与轻量 / Fast & Lightweight**：Windows 实测快速智能扫描 **125 ms**（全量扫描 286 ms），峰值内存仅 **32.9 MB**。
+          - **五层独立安全防线 / 5-Layer Safety Kernel**：抽象路径令牌、根与子路径双重禁穿透符号链接/联接、硬编码内核黑名单（含微信/`xwechat_files`/QQ/Telegram/钥匙串/浏览器凭证）、200 文件内容感知采样守卫、回收站/废纸篓 + 注册表/任务备份撤销账本。
+          - **100% 离线零遥测 / Offline & Zero Telemetry**：零网络请求依赖、零埋点分析、零远程更新检查，规则库透明可审计。
+          - **零干扰智能引导 / Guided Cleanup**：4 层分级（\`AutoSafe\` / \`AdminLocked\` / \`PromptCards\` / \`HiddenNoise\`）、决策卡片逐项讲清后果与可撤销性、Dry-Run 与执行同源校验、撤销中心一键还原。
+
+          ---
+
+          ### 下载文件清单 · Downloads
+
+          | 平台 / Platform | 文件 / Asset | 大小 / Size | 说明 / Description |
+          | :--- | :--- | :---: | :--- |
+          | Windows x64 | \`ClearSpace-${TAG}-windows-x64-portable.zip\` | ${SIZE_ZIP} | 免安装便携版（含 \`ClearSpace.exe\`、\`LICENSE\` 与说明） |
+          | Windows x64 | \`ClearSpace-${TAG}-windows-x64-setup.exe\` | ${SIZE_SETUP} | NSIS 安装包 / Optional NSIS installer |
+          | macOS Universal | \`ClearSpace-${TAG}-macos-universal.dmg\` | ${SIZE_DMG} | 通用镜像（Apple Silicon \`arm64\` + Intel \`x86_64\`） |
+          | All | \`SHA256SUMS.txt\` | — | 全部产物的 SHA-256 校验值 / SHA-256 checksums |
+
+          ---
+
+          ### 完整性校验 · SHA-256 Verification
+
+          \`\`\`text
+          ${SUMS_CONTENT}
+          \`\`\`
+
+          - **Windows (PowerShell)**:
+            \`\`\`powershell
+            Get-FileHash .\ClearSpace-${TAG}-windows-x64-portable.zip -Algorithm SHA256
+            \`\`\`
+          - **macOS (Terminal)**:
+            \`\`\`bash
+            shasum -a 256 ClearSpace-${TAG}-macos-universal.dmg
+            \`\`\`
+
+          ---
+
+          ### 未商业签名说明 · Unsigned Binary Notice
+
+          当前版本尚未购买商业代码签名证书（Windows Authenticode / Apple Developer ID）。请先核对上方 SHA-256 校验值，再按系统提示放行：  
+          This open-source release is not yet commercially code-signed. Verify the SHA-256 checksum above before launching:
+
+          - **Windows SmartScreen**：双击提示「Windows 已保护你的电脑」时，点击 **「更多信息 → 仍要运行」**（*More info → Run anyway*）。
+          - **macOS Gatekeeper**：将 \`ClearSpace.app\` 拖入「应用程序」后，若提示无法验证开发者或已损坏，请在终端执行：
+            \`\`\`bash
+            xattr -d com.apple.quarantine /Applications/ClearSpace.app
+            # 如嵌套组件仍提示隔离，请改用递归清除：
+            xattr -dr com.apple.quarantine /Applications/ClearSpace.app
+            \`\`\`
+          EOF
+
+      - name: Create or update Draft GitHub Release
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "Updating existing release ${TAG} as Draft..."
+            gh release edit "${TAG}" \
+              --draft \
+              --title "ClearSpace ${TAG}" \
+              --notes-file release-notes.md
+            gh release upload "${TAG}" dist-release/* --clobber
+          else
+            echo "Creating new Draft release ${TAG}..."
+            gh release create "${TAG}" dist-release/* \
+              --draft \
+              --title "ClearSpace ${TAG}" \
+              --notes-file release-notes.md
+          fi

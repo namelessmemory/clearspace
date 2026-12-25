@@ -488,12 +488,15 @@ export default function App() {
     [undoSessions],
   );
 
+  const appVersion = diagnostics?.appVersion ?? __APP_VERSION__;
+
   return (
     <div className="desktop-shell">
       <Sidebar
         locale={locale}
         theme={theme}
         activeTab={activeTab}
+        appVersion={appVersion}
         undoCount={activeUndoCount}
         residueCount={residueItems.filter((i) => i.action !== "None").length}
         onSelectTab={setActiveTab}
@@ -650,6 +653,7 @@ export default function App() {
         {activeTab === "about" && (
           <AboutPrivacyView
             locale={locale}
+            appVersion={appVersion}
             diagnostics={diagnostics}
             onOpenDataDir={(p) => void handleRevealPath(p)}
           />

@@ -209,6 +209,52 @@ if (zh && en) {
   }
 }
 
+const pkg = parsed.get("package.json");
+const tauriConf = parsed.get("src-tauri/tauri.conf.json");
+
+function extractTomlPackageVersion(relPath, sectionName) {
+  try {
+    const raw = fs.readFileSync(path.resolve(relPath), "utf8");
+    const sectionRegex = new RegExp(`\\[${sectionName.replace(".", "\\.")}\\]([\\s\\S]*?)(?=\\n\\[|$)`);
+    const match = raw.match(sectionRegex);
+    if (!match) return null;
+    const body = match[1];
+    const verMatch = body.match(/^\s*version\s*=\s*"([^"]+)"/m);
+    if (verMatch) return verMatch[1];
+    if (/^\s*version\.workspace\s*=\s*true/m.test(body)) return "@workspace";
+    return null;
+  } catch (err) {
+    hasError = true;
+    console.error(`FAIL ${relPath}: ${err.message}`);
+    return null;
+  }
+}
+
+const pkgVersion = pkg?.version;
+const tauriVersion = tauriConf?.version;
+const rootCargoVersion = extractTomlPackageVersion("Cargo.toml", "workspace.package");
+const tauriCargoVersion = extractTomlPackageVersion("src-tauri/Cargo.toml", "package");
+const resolvedTauriCargoVersion =
+  tauriCargoVersion === "@workspace" ? rootCargoVersion : tauriCargoVersion;
+
+if (!pkgVersion || !tauriVersion || !rootCargoVersion || !resolvedTauriCargoVersion) {
+  hasError = true;
+  console.error(
+    `FAIL version parity: missing version (package.json=${pkgVersion}, tauri.conf.json=${tauriVersion}, Cargo.toml=${rootCargoVersion}, src-tauri/Cargo.toml=${tauriCargoVersion})`,
+  );
+} else if (
+  pkgVersion !== tauriVersion ||
+  pkgVersion !== rootCargoVersion ||
+  pkgVersion !== resolvedTauriCargoVersion
+) {
+  hasError = true;
+  console.error(
+    `FAIL version parity: mismatch (package.json=${pkgVersion}, tauri.conf.json=${tauriVersion}, Cargo.toml=${rootCargoVersion}, src-tauri/Cargo.toml=${resolvedTauriCargoVersion})`,
+  );
+} else {
+  console.log(`OK version parity (${pkgVersion})`);
+}
+
 if (hasError) {
   process.exit(1);
 }

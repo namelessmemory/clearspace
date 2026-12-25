@@ -1,7 +1,7 @@
 {
   "name": "clearspace",
   "private": true,
-  "version": "0.1.0",
+  "version": "1.0.0",
   "type": "module",
   "description": "Offline, zero-telemetry cross-platform disk cleaner for Windows and macOS (Rust + Tauri 2 + React/TS)",
   "license": "MIT",

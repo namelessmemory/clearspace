@@ -1399,7 +1399,7 @@ mod tests {
             data_dir: root.join("data"),
             rules_dir: None,
             app_self_dir: None,
-            app_version: "0.1.0".to_string(),
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
             target_os,
         }
     }
