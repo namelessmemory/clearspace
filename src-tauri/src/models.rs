@@ -1,4 +1,4 @@
-use cleaner_core::{CleanAction, ScanItem, SmartCleanPlan};
+use cleaner_core::{CleanAction, InstalledApp, ScanItem, SmartCleanPlan};
 use serde::{Deserialize, Serialize};
 
 fn default_true() -> bool {
@@ -186,4 +186,42 @@ pub struct AppDiagnostics {
     pub data_dir: String,
     pub rules_loaded: usize,
     pub rule_source: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstalledAppsResponse {
+    pub apps: Vec<InstalledApp>,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanAppArtifactsRequest {
+    pub app: InstalledApp,
+    #[serde(default = "default_true")]
+    pub include_bundled: bool,
+    #[serde(default)]
+    pub selected_bundled_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LaunchUninstallerRequest {
+    pub app: InstalledApp,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LaunchUninstallerResponse {
+    pub launched: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StopAppProcessesRequest {
+    pub app: InstalledApp,
+    #[serde(default)]
+    pub bundled_apps: Vec<InstalledApp>,
 }

@@ -14,14 +14,16 @@ use crate::common::{
     clear_dir_contents_non_reparse, measure_dir_bytes_readonly, utc_now_iso8601,
 };
 use crate::mac_logic::{
-    discover_installed_apps_in_dirs, parse_brew_cleanup_dry_run, parse_simctl_unavailable_count,
-    parse_tmutil_local_snapshots, scan_macos_library_residue,
+    discover_installed_apps_in_dirs, filter_macos_target_pids, find_bundled_macos_apps,
+    parse_brew_cleanup_dry_run, parse_simctl_unavailable_count, parse_tmutil_local_snapshots,
+    scan_macos_app_artifacts, scan_macos_library_residue,
 };
 use cleaner_core::{
-    is_abs_posix_path, is_kernel_protected, is_metadata_reparse, is_path_guard_safe, CleanAction,
-    CleanTier, DriveInfo, EvidenceKind, InstalledApp, PermissionStatus, PlatformAdapter,
-    ResidueScanOptions, ScanEngine, ScanItem, SystemActionKind, SystemActionResult, TokenContext,
-    UndoEntry, UndoJournal,
+    is_abs_posix_path, is_kernel_protected, is_metadata_reparse, is_path_guard_safe,
+    AppArtifactScanResult, CleanAction, CleanTier, DriveInfo, EvidenceKind, InstalledApp,
+    PermissionStatus, PlatformAdapter, ResidueScanOptions, ScanEngine, ScanItem,
+    StopAppProcessesReport, SystemActionKind, SystemActionResult, TokenContext, UndoEntry,
+    UndoJournal,
 };
 use std::collections::HashSet;
 use std::ffi::CString;
@@ -153,6 +155,33 @@ fn enumerate_process_comm_paths() -> Vec<PathBuf> {
         }
         if seen.insert(trimmed.to_string()) {
             out.push(PathBuf::from(trimmed));
+        }
+    }
+    out
+}
+
+fn enumerate_process_pid_and_paths() -> Vec<(u32, PathBuf)> {
+    let Ok(output) = Command::new("/bin/ps")
+        .args(["-axo", "pid=,comm="])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let trimmed = line.trim();
+        let Some((pid_str, comm)) = trimmed.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let Ok(pid) = pid_str.trim().parse::<u32>() else {
+            continue;
+        };
+        let path_str = comm.trim();
+        if !path_str.is_empty() {
+            out.push((pid, PathBuf::from(path_str)));
         }
     }
     out
@@ -414,7 +443,159 @@ impl PlatformAdapter for MacosAdapter {
         if let Some(home) = self.effective_home() {
             dirs.push(home.join("Applications"));
         }
-        discover_installed_apps_in_dirs(&dirs)
+        let mut apps = discover_installed_apps_in_dirs(&dirs);
+        let running_paths: Vec<String> = self
+            .running_process_paths()
+            .into_iter()
+            .map(|p| p.to_string_lossy().to_lowercase())
+            .collect();
+        let self_dir_lower = self
+            .app_self_dir
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_lowercase());
+
+        for app in &mut apps {
+            if let Some(ref loc) = app.install_location {
+                let loc_l = loc.to_lowercase();
+                app.is_running = running_paths.iter().any(|rp| rp.starts_with(&loc_l));
+                if let Some(ref sd) = self_dir_lower {
+                    if sd.starts_with(&loc_l) {
+                        app.is_protected = true;
+                    }
+                }
+            }
+        }
+        apps
+    }
+
+    fn scan_app_artifacts(
+        &self,
+        app: &InstalledApp,
+        include_bundled: bool,
+        selected_bundled_ids: &[String],
+    ) -> AppArtifactScanResult {
+        let Some(home) = self.effective_home() else {
+            return AppArtifactScanResult {
+                app: app.clone(),
+                ..AppArtifactScanResult::default()
+            };
+        };
+        let all_apps = self.list_installed_apps();
+        let bundled = find_bundled_macos_apps(app, &all_apps);
+        let mut active_targets: Vec<&InstalledApp> = vec![app];
+        if include_bundled {
+            let selected_set: HashSet<String> = selected_bundled_ids
+                .iter()
+                .map(|s| s.to_ascii_lowercase())
+                .collect();
+            for b in &bundled {
+                let bid = b.app.id.to_ascii_lowercase();
+                let include = if selected_set.is_empty() {
+                    b.high_confidence
+                } else {
+                    selected_set.contains(&bid)
+                };
+                if include {
+                    if let Some(found) = all_apps.iter().find(|a| a.id.eq_ignore_ascii_case(&b.app.id))
+                    {
+                        active_targets.push(found);
+                    }
+                }
+            }
+        }
+        let running_paths = self.running_process_paths();
+        let ctx = self.build_token_context(None);
+        scan_macos_app_artifacts(&home, app, &active_targets, &all_apps, &running_paths, &ctx)
+    }
+
+    fn launch_official_uninstaller(&self, app: &InstalledApp) -> Result<String, String> {
+        Ok(format!(
+            "macOS apps do not use a separate uninstaller wizard. Select the bundle for '{}' and click Clean to move it and its associated files safely to Trash.",
+            app.name
+        ))
+    }
+
+    fn stop_app_processes(
+        &self,
+        app: &InstalledApp,
+        bundled_apps: &[InstalledApp],
+    ) -> Result<StopAppProcessesReport, String> {
+        if app.is_protected || app.is_system_component {
+            return Err(format!(
+                "Refusing to stop processes for protected/system app '{}'.",
+                app.name
+            ));
+        }
+
+        let mut target_app_paths: Vec<String> = Vec::new();
+        for candidate in std::iter::once(app).chain(bundled_apps.iter()) {
+            if candidate.is_protected || candidate.is_system_component {
+                continue;
+            }
+            if let Some(ref loc) = candidate.install_location {
+                if loc.ends_with(".app") {
+                    target_app_paths.push(loc.clone());
+                }
+            }
+        }
+        if target_app_paths.is_empty() {
+            return Ok(StopAppProcessesReport::default());
+        }
+
+        let mut report = StopAppProcessesReport::default();
+        let self_pid = std::process::id();
+        let targets = filter_macos_target_pids(
+            &enumerate_process_pid_and_paths(),
+            &target_app_paths,
+            self_pid,
+        );
+
+        for (pid, name) in &targets {
+            let rc = unsafe { libc::kill(*pid as libc::pid_t, libc::SIGTERM) };
+            if rc == 0 {
+                report.stopped_pids.push(*pid);
+                if !report.stopped_names.contains(name) {
+                    report.stopped_names.push(name.clone());
+                }
+            } else {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::ESRCH) {
+                    report
+                        .failed
+                        .push(format!("{} (PID {}): {}", name, pid, err));
+                }
+            }
+        }
+
+        std::thread::sleep(std::time::Duration::from_millis(450));
+        let survivors = filter_macos_target_pids(
+            &enumerate_process_pid_and_paths(),
+            &target_app_paths,
+            self_pid,
+        );
+        for (pid, name) in &survivors {
+            let rc = unsafe { libc::kill(*pid as libc::pid_t, libc::SIGKILL) };
+            if rc == 0 && !report.stopped_pids.contains(pid) {
+                report.stopped_pids.push(*pid);
+                if !report.stopped_names.contains(name) {
+                    report.stopped_names.push(name.clone());
+                }
+            }
+        }
+
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let remaining = filter_macos_target_pids(
+            &enumerate_process_pid_and_paths(),
+            &target_app_paths,
+            self_pid,
+        );
+        for (_, name) in remaining {
+            if !report.still_running.contains(&name) {
+                report.still_running.push(name);
+            }
+        }
+
+        Ok(report)
     }
 
     fn scan_residue(&self, opts: &ResidueScanOptions) -> Vec<ScanItem> {
@@ -428,10 +609,8 @@ impl PlatformAdapter for MacosAdapter {
         for extra in &opts.extra_installed_names {
             apps.push(InstalledApp {
                 name: extra.clone(),
-                identifier: None,
-                publisher: None,
-                install_location: None,
                 source: "Extra".to_string(),
+                ..InstalledApp::default()
             });
         }
         let running = self.running_app_names();

@@ -275,5 +275,57 @@ export interface AppDiagnostics {
   ruleSource: string;
 }
 
-export type NavTab = "smart" | "deep" | "residue" | "undo" | "about";
+export type NavTab = "smart" | "deep" | "residue" | "uninstall" | "undo" | "about";
 export type ThemeMode = "light" | "dark";
+
+export interface InstalledApp {
+  id: string;
+  name: string;
+  identifier: string | null;
+  publisher: string | null;
+  version: string | null;
+  installLocation: string | null;
+  uninstallCommand: string | null;
+  quietUninstallCommand: string | null;
+  installDate: string | null;
+  estimatedBytes: number;
+  registryKey: string | null;
+  isSystemComponent: boolean;
+  isProtected: boolean;
+  isRunning: boolean;
+  source: string;
+}
+
+export interface BundledAppMatch {
+  app: InstalledApp;
+  reason: string;
+  highConfidence: boolean;
+}
+
+export interface AppArtifactScanResult {
+  app: InstalledApp;
+  runningProcesses: string[];
+  bundledApps: BundledAppMatch[];
+  items: ScanItem[];
+  recommendedIds: string[];
+  blockedItems: string[];
+  totalBytes: number;
+  durationMs: number;
+}
+
+export interface InstalledAppsResponse {
+  apps: InstalledApp[];
+  durationMs: number;
+}
+
+export interface LaunchUninstallerResponse {
+  launched: boolean;
+  message: string;
+}
+
+export interface StopAppProcessesReport {
+  stoppedPids: number[];
+  stoppedNames: string[];
+  failed: string[];
+  stillRunning: string[];
+}

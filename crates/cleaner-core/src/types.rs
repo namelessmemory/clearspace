@@ -253,6 +253,19 @@ pub struct UndoEntry {
     pub task_path: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StopAppProcessesReport {
+    #[serde(default)]
+    pub stopped_pids: Vec<u32>,
+    #[serde(default)]
+    pub stopped_names: Vec<String>,
+    #[serde(default)]
+    pub failed: Vec<String>,
+    #[serde(default)]
+    pub still_running: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DriveInfo {
@@ -277,14 +290,66 @@ pub struct PermissionStatus {
     pub target_profile: Option<PathBuf>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InstalledApp {
+    #[serde(default)]
+    pub id: String,
     pub name: String,
+    #[serde(default)]
     pub identifier: Option<String>,
+    #[serde(default)]
     pub publisher: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
     pub install_location: Option<String>,
+    #[serde(default)]
+    pub uninstall_command: Option<String>,
+    #[serde(default)]
+    pub quiet_uninstall_command: Option<String>,
+    #[serde(default)]
+    pub install_date: Option<String>,
+    #[serde(default)]
+    pub estimated_bytes: u64,
+    #[serde(default)]
+    pub registry_key: Option<String>,
+    #[serde(default)]
+    pub is_system_component: bool,
+    #[serde(default)]
+    pub is_protected: bool,
+    #[serde(default)]
+    pub is_running: bool,
+    #[serde(default)]
     pub source: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BundledAppMatch {
+    pub app: InstalledApp,
+    pub reason: String,
+    pub high_confidence: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppArtifactScanResult {
+    pub app: InstalledApp,
+    #[serde(default)]
+    pub running_processes: Vec<String>,
+    #[serde(default)]
+    pub bundled_apps: Vec<BundledAppMatch>,
+    #[serde(default)]
+    pub items: Vec<ScanItem>,
+    #[serde(default)]
+    pub recommended_ids: Vec<String>,
+    #[serde(default)]
+    pub blocked_items: Vec<String>,
+    #[serde(default)]
+    pub total_bytes: u64,
+    #[serde(default)]
+    pub duration_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -355,6 +420,27 @@ pub trait PlatformAdapter: Send + Sync {
     fn running_app_names(&self) -> Vec<String>;
     fn running_process_paths(&self) -> Vec<PathBuf>;
     fn list_installed_apps(&self) -> Vec<InstalledApp>;
+    fn scan_app_artifacts(
+        &self,
+        app: &InstalledApp,
+        _include_bundled: bool,
+        _selected_bundled_ids: &[String],
+    ) -> AppArtifactScanResult {
+        AppArtifactScanResult {
+            app: app.clone(),
+            ..AppArtifactScanResult::default()
+        }
+    }
+    fn launch_official_uninstaller(&self, _app: &InstalledApp) -> Result<String, String> {
+        Err("Official uninstaller launch is not supported on this platform.".to_string())
+    }
+    fn stop_app_processes(
+        &self,
+        _app: &InstalledApp,
+        _bundled_apps: &[InstalledApp],
+    ) -> Result<StopAppProcessesReport, String> {
+        Err("Stopping app processes is not supported on this platform.".to_string())
+    }
     fn scan_residue(&self, opts: &ResidueScanOptions) -> Vec<ScanItem>;
     fn scan_system_deep_items(&self) -> Vec<ScanItem>;
     fn run_system_action(&self, action: SystemActionKind) -> Result<SystemActionResult, String>;

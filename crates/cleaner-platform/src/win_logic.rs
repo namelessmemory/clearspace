@@ -5,7 +5,10 @@
 //! unit-tested on both Windows and macOS CI.
 
 use crate::common::normalize_match_name;
-use cleaner_core::{is_abs_windows_path, is_unc_path};
+use cleaner_core::{
+    is_abs_windows_path, is_path_guard_safe_str, is_unc_path, BundledAppMatch, InstalledApp,
+    TokenContext,
+};
 use serde_json::Value;
 use std::collections::HashSet;
 
@@ -547,14 +550,20 @@ pub fn is_name_protected(name: &str) -> bool {
     n.is_empty() || FOLDER_PROTECT.contains(&n.as_str())
 }
 
-/// Uninstall registry record used for 2-pass residue classification.
+/// Uninstall registry record used for 2-pass residue classification and app uninstallation.
 #[derive(Debug, Clone, Default)]
 pub struct UninstallEntryRecord {
     pub display_name: String,
+    pub display_version: String,
     pub uninstall_string: String,
+    pub quiet_uninstall_string: String,
     pub install_location: String,
+    pub install_date: String,
     pub display_icon: String,
     pub publisher: String,
+    pub estimated_size_kb: u64,
+    pub parent_key_name: String,
+    pub parent_display_name: String,
     pub system_component: bool,
     pub is_msi: bool,
     pub reg_full_name: String,
@@ -778,4 +787,792 @@ pub fn parent_windows_dir(path: &str) -> Option<&str> {
         return None;
     }
     Some(&trimmed[..idx])
+}
+
+/// Giant multi-product publishers excluded from same-day/same-publisher bundle heuristics.
+const GIANT_PUBLISHERS: &[&str] = &[
+    "microsoft",
+    "google",
+    "apple",
+    "adobe",
+    "valve",
+    "jetbrains",
+    "nvidia",
+    "intel",
+    "amd",
+    "oracle",
+    "mozilla",
+    "meta",
+    "tencent",
+    "alibaba",
+    "bytedance",
+    "amazon",
+    "github",
+    "python",
+    "nodejs",
+];
+
+/// Companion / helper suffixes used for medium-confidence bundle detection.
+const BUNDLE_HELPER_SUFFIXES: &[&str] = &[
+    "updater",
+    "update",
+    "helper",
+    "service",
+    "agent",
+    "launcher",
+    "crash",
+    "crashpad",
+    "monitor",
+    "daemon",
+    "plugin",
+    "assistant",
+    "guard",
+    "tray",
+    "升级",
+    "助手",
+    "服务",
+    "托盘",
+    "守护",
+];
+
+fn normalize_win_dir(path: &str) -> String {
+    let stripped = strip_windows_long_prefix(path);
+    stripped.replace('/', "\\").trim_end_matches('\\').to_string()
+}
+
+/// Verifies that `path` is a safe, dedicated application install directory (never a drive root,
+/// OS folder, user root, or shared container like `Program Files` / `AppData\Local\Programs`).
+pub fn is_safe_dedicated_install_dir(path: &str, ctx: &TokenContext) -> bool {
+    let norm = normalize_win_dir(path);
+    if norm.is_empty() || is_unc_path(&norm) || !is_abs_windows_path(&norm) {
+        return false;
+    }
+    if !is_path_guard_safe_str(&norm, Some(ctx)) {
+        return false;
+    }
+
+    let lower = norm.to_ascii_lowercase();
+    let segments: Vec<&str> = lower.split('\\').filter(|s| !s.is_empty()).collect();
+    if segments.len() < 2 {
+        return false;
+    }
+
+    // Reject well-known shared container roots regardless of drive letter.
+    let rel = segments[1..].join("\\");
+    let blocked_rels = [
+        "windows",
+        r"windows\system32",
+        r"windows\syswow64",
+        r"windows\temp",
+        "program files",
+        r"program files\common files",
+        "program files (x86)",
+        r"program files (x86)\common files",
+        "programdata",
+        "users",
+        r"users\public",
+        "downloads",
+        "desktop",
+        "documents",
+        "temp",
+        "tmp",
+    ];
+    if blocked_rels.contains(&rel.as_str()) {
+        return false;
+    }
+
+    // Reject user-level container dirs (`...\AppData\Local`, `...\AppData\Local\Programs`, etc.)
+    for suffix in [
+        r"\appdata",
+        r"\appdata\local",
+        r"\appdata\roaming",
+        r"\appdata\locallow",
+        r"\appdata\local\programs",
+        r"\appdata\local\temp",
+        r"\desktop",
+        r"\downloads",
+        r"\documents",
+    ] {
+        if lower.ends_with(suffix) {
+            return false;
+        }
+    }
+
+    // Also reject exact matches against TokenContext container roots.
+    for opt in [
+        ctx.win.as_deref(),
+        ctx.program_data.as_deref(),
+        ctx.pf.as_deref(),
+        ctx.pf86.as_deref(),
+        ctx.profile.as_deref(),
+        ctx.local.as_deref(),
+        ctx.roaming.as_deref(),
+        ctx.docs.as_deref(),
+        ctx.temp.as_deref(),
+        ctx.home.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let root_norm = normalize_win_dir(opt).to_ascii_lowercase();
+        if !root_norm.is_empty() && lower == root_norm {
+            return false;
+        }
+    }
+
+    true
+}
+
+/// Infers a safe dedicated install directory from an uninstall registry record.
+/// Checks `InstallLocation` first, then parent of `UninstallString` exe, then parent of `DisplayIcon`.
+pub fn infer_install_dir(
+    rec: &UninstallEntryRecord,
+    file_exists: &dyn Fn(&str) -> bool,
+    dir_exists: &dyn Fn(&str) -> bool,
+    ctx: &TokenContext,
+) -> Option<String> {
+    let candidates: Vec<String> = {
+        let mut cands = Vec::new();
+        let il = normalize_win_dir(&rec.install_location);
+        if !il.is_empty() {
+            cands.push(il);
+        }
+        let us_exe = extract_cmd_exe_path(&rec.uninstall_string, file_exists);
+        if is_abs_windows_path(&us_exe) {
+            let exe_lower = us_exe.to_ascii_lowercase();
+            // Never treat System32 (e.g. msiexec.exe) as the app's install directory.
+            if !exe_lower.contains(r"\windows\system32\") && !exe_lower.contains(r"\windows\syswow64\")
+            {
+                if let Some(p) = parent_windows_dir(&us_exe) {
+                    cands.push(normalize_win_dir(p));
+                }
+            }
+        }
+        let icon_clean = rec.display_icon.split(',').next().unwrap_or("").trim();
+        let icon_exe = extract_cmd_exe_path(icon_clean, file_exists);
+        if is_abs_windows_path(&icon_exe) {
+            let icon_lower = icon_exe.to_ascii_lowercase();
+            if !icon_lower.contains(r"\windows\system32\")
+                && !icon_lower.contains(r"\windows\syswow64\")
+            {
+                if let Some(p) = parent_windows_dir(&icon_exe) {
+                    cands.push(normalize_win_dir(p));
+                }
+            }
+        }
+        cands
+    };
+
+    for cand in candidates {
+        if is_safe_dedicated_install_dir(&cand, ctx) && dir_exists(&cand) {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// Splits a raw Windows command line argument tail honoring double quotes.
+fn split_windows_args(raw: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut has_token = false;
+
+    for ch in raw.chars() {
+        match ch {
+            '"' => {
+                in_quotes = !in_quotes;
+                has_token = true;
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                if has_token {
+                    args.push(std::mem::take(&mut cur));
+                    has_token = false;
+                }
+            }
+            c => {
+                cur.push(c);
+                has_token = true;
+            }
+        }
+    }
+    if has_token {
+        args.push(cur);
+    }
+    args
+}
+
+/// Parses a Windows `UninstallString` into `(executable, args)` without invoking a shell.
+/// Automatically converts `msiexec /I{GUID}` (or `-I{GUID}`) into `/X{GUID}` so it triggers uninstall.
+pub fn parse_uninstall_command(
+    raw_cmd: &str,
+    file_exists: &dyn Fn(&str) -> bool,
+) -> Option<(String, Vec<String>)> {
+    let trimmed = raw_cmd.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let (exe, rest) = if let Some(after_quote) = trimmed.strip_prefix('"') {
+        let end = after_quote.find('"')?;
+        let exe_part = after_quote[..end].trim().to_string();
+        let rest_part = after_quote[end + 1..].trim();
+        (exe_part, rest_part)
+    } else {
+        let exe_part = extract_cmd_exe_path(trimmed, file_exists);
+        if exe_part.is_empty() {
+            return None;
+        }
+        let rest_part = trimmed
+            .strip_prefix(&exe_part)
+            .unwrap_or("")
+            .trim();
+        (exe_part, rest_part)
+    };
+
+    if exe.is_empty() {
+        return None;
+    }
+
+    let mut args = split_windows_args(rest);
+    let exe_leaf = exe
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(&exe)
+        .to_ascii_lowercase();
+
+    if exe_leaf == "msiexec" || exe_leaf == "msiexec.exe" {
+        let mut saw_uninstall = false;
+        for arg in &mut args {
+            let lower = arg.to_ascii_lowercase();
+            if lower.starts_with("/x") || lower.starts_with("-x") {
+                saw_uninstall = true;
+            } else if lower == "/i" || lower == "-i" {
+                *arg = "/X".to_string();
+                saw_uninstall = true;
+            } else if let Some(guid) = arg.strip_prefix("/I").or_else(|| arg.strip_prefix("/i")) {
+                if guid.starts_with('{') {
+                    *arg = format!("/X{}", guid);
+                    saw_uninstall = true;
+                }
+            } else if let Some(guid) = arg.strip_prefix("-I").or_else(|| arg.strip_prefix("-i")) {
+                if guid.starts_with('{') {
+                    *arg = format!("/X{}", guid);
+                    saw_uninstall = true;
+                }
+            }
+        }
+        let _ = saw_uninstall;
+    }
+
+    Some((exe, args))
+}
+
+fn is_path_same_or_inside(child: &str, parent: &str) -> bool {
+    let c = normalize_win_dir(child).to_ascii_lowercase();
+    let p = normalize_win_dir(parent).to_ascii_lowercase();
+    if c.is_empty() || p.is_empty() {
+        return false;
+    }
+    c == p || c.starts_with(&format!(r"{}\", p))
+}
+
+fn is_giant_publisher(publisher: &str) -> bool {
+    let norm = normalize_match_name(publisher);
+    if norm.is_empty() {
+        return true;
+    }
+    GIANT_PUBLISHERS.iter().any(|g| norm.contains(g))
+}
+
+/// Detects companion / bundled Windows desktop applications related to `target`.
+/// `parent_links` holds `(app_id, parent_key_name, parent_display_name)` triples.
+pub fn find_bundled_windows_apps(
+    target: &InstalledApp,
+    all_apps: &[InstalledApp],
+    parent_links: &[(String, String, String)],
+) -> Vec<BundledAppMatch> {
+    let mut matches = Vec::new();
+    let mut seen_ids = HashSet::new();
+    let target_id_lower = target.id.to_ascii_lowercase();
+    let target_key_leaf = target
+        .registry_key
+        .as_deref()
+        .and_then(|k| k.rsplit('\\').next())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let target_name_norm = normalize_match_name(&target.name);
+    let target_dir = target
+        .install_location
+        .as_deref()
+        .map(normalize_win_dir)
+        .filter(|s| !s.is_empty());
+    let target_date = target
+        .install_date
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let target_pub = target
+        .publisher
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let target_pub_norm = target_pub.map(normalize_match_name).unwrap_or_default();
+
+    for other in all_apps {
+        if other.id.to_ascii_lowercase() == target_id_lower {
+            continue;
+        }
+        if other.is_system_component || other.is_protected {
+            continue;
+        }
+        if !seen_ids.insert(other.id.to_ascii_lowercase()) {
+            continue;
+        }
+
+        // 1. High confidence: same or nested validated install directory.
+        if let (Some(ref t_dir), Some(ref o_dir)) = (&target_dir, &other.install_location) {
+            if is_path_same_or_inside(o_dir, t_dir) {
+                matches.push(BundledAppMatch {
+                    app: other.clone(),
+                    reason: format!("Shares install directory: {}", t_dir),
+                    high_confidence: true,
+                });
+                continue;
+            }
+        }
+        // Check if other's uninstall command executable resides inside target's install directory.
+        if let (Some(ref t_dir), Some(ref o_cmd)) = (&target_dir, &other.uninstall_command) {
+            let exe = extract_cmd_exe_path(o_cmd, &|_| false);
+            if is_abs_windows_path(&exe) && is_path_same_or_inside(&exe, t_dir) {
+                matches.push(BundledAppMatch {
+                    app: other.clone(),
+                    reason: format!("Uninstaller resides inside: {}", t_dir),
+                    high_confidence: true,
+                });
+                continue;
+            }
+        }
+
+        // 2. High confidence: ParentKeyName / ParentDisplayName points to target.
+        if let Some((_, pkey, pdisp)) = parent_links
+            .iter()
+            .find(|(id, _, _)| id.eq_ignore_ascii_case(&other.id))
+        {
+            let pkey_l = pkey.trim().to_ascii_lowercase();
+            let pdisp_n = normalize_match_name(pdisp);
+            let key_hit = !target_key_leaf.is_empty() && !pkey_l.is_empty() && pkey_l == target_key_leaf;
+            let disp_hit = !target_name_norm.is_empty() && !pdisp_n.is_empty() && pdisp_n == target_name_norm;
+            if key_hit || disp_hit {
+                matches.push(BundledAppMatch {
+                    app: other.clone(),
+                    reason: format!("Registered child component of {}", target.name),
+                    high_confidence: true,
+                });
+                continue;
+            }
+        }
+
+        // 3. Medium confidence: companion helper name suffix.
+        let other_name_lower = other.name.trim().to_lowercase();
+        let other_name_norm = normalize_match_name(&other.name);
+        if target_name_norm.chars().count() >= 4
+            && other_name_norm.starts_with(&target_name_norm)
+            && other_name_norm.len() > target_name_norm.len()
+        {
+            let tail_norm = &other_name_norm[target_name_norm.len()..];
+            let has_suffix = BUNDLE_HELPER_SUFFIXES
+                .iter()
+                .any(|suf| tail_norm.contains(suf) || other_name_lower.contains(suf));
+            if has_suffix {
+                matches.push(BundledAppMatch {
+                    app: other.clone(),
+                    reason: format!("Companion helper naming match for {}", target.name),
+                    high_confidence: false,
+                });
+                continue;
+            }
+        }
+
+        // 4. Medium confidence: identical non-empty install date & non-giant publisher.
+        if let (Some(t_date), Some(o_date)) = (target_date, other.install_date.as_deref()) {
+            let o_date_t = o_date.trim();
+            if !o_date_t.is_empty() && t_date == o_date_t && !target_pub_norm.is_empty() {
+                let o_pub_norm = other
+                    .publisher
+                    .as_deref()
+                    .map(normalize_match_name)
+                    .unwrap_or_default();
+                if o_pub_norm == target_pub_norm
+                    && !is_giant_publisher(target_pub.unwrap_or(""))
+                {
+                    matches.push(BundledAppMatch {
+                        app: other.clone(),
+                        reason: format!(
+                            "Installed on same date ({}) by {}",
+                            t_date,
+                            target_pub.unwrap_or("")
+                        ),
+                        high_confidence: false,
+                    });
+                }
+            }
+        }
+    }
+
+    matches.sort_by(|a, b| {
+        b.high_confidence
+            .cmp(&a.high_confidence)
+            .then_with(|| a.app.name.to_lowercase().cmp(&b.app.name.to_lowercase()))
+    });
+    matches
+}
+
+/// Anti-collision matching profile for targeted app artifact discovery.
+#[derive(Debug, Clone, Default)]
+pub struct AppMatchProfile {
+    pub exact_names: HashSet<String>,
+    pub dir_leaves: HashSet<String>,
+    pub product_tokens: HashSet<String>,
+    pub install_dirs_lower: Vec<String>,
+    pub exe_stems: HashSet<String>,
+}
+
+fn is_pure_version_or_number(token: &str) -> bool {
+    !token.is_empty()
+        && token
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == '.' || c == 'v' || c == 'x')
+}
+
+fn extract_raw_app_tokens(app: &InstalledApp) -> (HashSet<String>, HashSet<String>, HashSet<String>) {
+    let mut exact = HashSet::new();
+    let mut leaves = HashSet::new();
+    let mut tokens = HashSet::new();
+
+    let norm_name = normalize_match_name(&app.name);
+    if norm_name.chars().count() >= 3 && !is_name_protected(&norm_name) {
+        exact.insert(norm_name.clone());
+        if norm_name.chars().count() >= 4
+            && !TOKEN_STOPWORDS.contains(&norm_name.as_str())
+            && !is_pure_version_or_number(&norm_name)
+        {
+            tokens.insert(norm_name);
+        }
+    }
+
+    if let Some(ref dir) = app.install_location {
+        let norm_dir = normalize_win_dir(dir);
+        if let Some(leaf) = norm_dir.rsplit('\\').next() {
+            let nl = normalize_match_name(leaf);
+            if nl.chars().count() >= 3
+                && !is_name_protected(&nl)
+                && !TOKEN_STOPWORDS.contains(&nl.as_str())
+                && !is_pure_version_or_number(&nl)
+            {
+                leaves.insert(nl.clone());
+                exact.insert(nl.clone());
+                if nl.chars().count() >= 4 {
+                    tokens.insert(nl);
+                }
+            }
+        }
+    }
+
+    for seg in app
+        .name
+        .to_lowercase()
+        .split(|c: char| matches!(c, ' ' | '_' | '-' | '.' | '(' | ')' | '[' | ']' | '/'))
+    {
+        let ns = normalize_match_name(seg);
+        if ns.chars().count() >= 4
+            && !is_name_protected(&ns)
+            && !TOKEN_STOPWORDS.contains(&ns.as_str())
+            && !is_pure_version_or_number(&ns)
+        {
+            tokens.insert(ns);
+        }
+    }
+
+    (exact, leaves, tokens)
+}
+
+/// Builds an anti-collision `AppMatchProfile` for `targets`, removing any generic token or
+/// name that also belongs to `unrelated_apps` so cleanup never spills onto another installed app.
+pub fn build_app_match_tokens(
+    targets: &[&InstalledApp],
+    unrelated_apps: &[&InstalledApp],
+) -> AppMatchProfile {
+    let mut exact_names = HashSet::new();
+    let mut dir_leaves = HashSet::new();
+    let mut product_tokens = HashSet::new();
+    let mut install_dirs_lower = Vec::new();
+    let mut exe_stems = HashSet::new();
+
+    for app in targets {
+        let (ex, lf, tk) = extract_raw_app_tokens(app);
+        exact_names.extend(ex);
+        dir_leaves.extend(lf);
+        product_tokens.extend(tk);
+
+        if let Some(ref dir) = app.install_location {
+            let norm = normalize_win_dir(dir).to_ascii_lowercase();
+            if !norm.is_empty() && !install_dirs_lower.contains(&norm) {
+                install_dirs_lower.push(norm);
+            }
+        }
+        if let Some(ref cmd) = app.uninstall_command {
+            let exe = extract_cmd_exe_path(cmd, &|_| false);
+            if let Some(leaf) = exe.rsplit(['\\', '/']).next() {
+                let stem = leaf
+                    .strip_suffix(".exe")
+                    .or_else(|| leaf.strip_suffix(".EXE"))
+                    .unwrap_or(leaf)
+                    .to_ascii_lowercase();
+                if stem.len() >= 4
+                    && stem != "uninstall"
+                    && stem != "unins000"
+                    && stem != "uninst"
+                    && stem != "setup"
+                    && stem != "msiexec"
+                {
+                    exe_stems.insert(stem);
+                }
+            }
+        }
+    }
+
+    // Remove tokens that collide with unrelated installed apps.
+    let mut unrelated_tokens = HashSet::new();
+    let mut unrelated_exact = HashSet::new();
+    for other in unrelated_apps {
+        let (ex, lf, tk) = extract_raw_app_tokens(other);
+        unrelated_exact.extend(ex);
+        unrelated_exact.extend(lf);
+        unrelated_tokens.extend(tk);
+    }
+
+    product_tokens.retain(|t| !unrelated_tokens.contains(t));
+    // Keep exact names only if they don't literally equal an unrelated app's exact name.
+    exact_names.retain(|n| !unrelated_exact.contains(n));
+    dir_leaves.retain(|l| !unrelated_exact.contains(l));
+
+    AppMatchProfile {
+        exact_names,
+        dir_leaves,
+        product_tokens,
+        install_dirs_lower,
+        exe_stems,
+    }
+}
+
+impl AppMatchProfile {
+    pub fn matches_exact_name(&self, candidate: &str) -> bool {
+        let n = normalize_match_name(candidate);
+        if n.is_empty() || is_name_protected(&n) || TOKEN_STOPWORDS.contains(&n.as_str()) {
+            return false;
+        }
+        if self.exact_names.contains(&n) || self.dir_leaves.contains(&n) {
+            return true;
+        }
+        if n.chars().count() >= 5 && self.product_tokens.contains(&n) {
+            return true;
+        }
+        false
+    }
+
+    pub fn matches_vendor_product(&self, vendor_dir: &str, product_dir: &str) -> bool {
+        let _ = vendor_dir;
+        self.matches_exact_name(product_dir)
+    }
+
+    pub fn path_under_install_dirs(&self, candidate_path: &str) -> bool {
+        let norm = normalize_win_dir(candidate_path).to_ascii_lowercase();
+        if norm.is_empty() {
+            return false;
+        }
+        self.install_dirs_lower
+            .iter()
+            .any(|dir| norm == *dir || norm.starts_with(&format!(r"{}\", dir)))
+    }
+}
+
+/// Pure-Rust scanner checking whether a Windows `.lnk` shortcut binary references any target
+/// install directory (checks both ASCII and UTF-16LE encodings, capped at 64 KB).
+pub fn lnk_bytes_reference_any_dir(bytes: &[u8], install_dirs_lower: &[String]) -> bool {
+    if bytes.is_empty() || install_dirs_lower.is_empty() {
+        return false;
+    }
+    let slice = &bytes[..bytes.len().min(65_536)];
+    let needles: Vec<String> = install_dirs_lower
+        .iter()
+        .map(|d| normalize_win_dir(d).to_ascii_lowercase())
+        .filter(|d| d.len() >= 4)
+        .collect();
+    if needles.is_empty() {
+        return false;
+    }
+
+    // 1. ASCII / single-byte substring scan.
+    let ascii_lower: String = slice
+        .iter()
+        .map(|&b| {
+            if (0x20..=0x7E).contains(&b) {
+                (b as char).to_ascii_lowercase()
+            } else {
+                '\0'
+            }
+        })
+        .collect();
+    let ascii_norm = ascii_lower.replace('/', "\\");
+    if needles.iter().any(|n| ascii_norm.contains(n.as_str())) {
+        return true;
+    }
+
+    // 2. UTF-16LE scan (check both even and odd alignments so unaligned strings inside .lnk match).
+    for offset in [0usize, 1usize] {
+        if slice.len() <= offset + 1 {
+            continue;
+        }
+        let mut utf16 = String::with_capacity((slice.len() - offset) / 2);
+        for chunk in slice[offset..].chunks_exact(2) {
+            let u = u16::from_le_bytes([chunk[0], chunk[1]]);
+            if (0x20..=0x7E).contains(&u) {
+                let c = char::from_u32(u as u32).unwrap_or('\0').to_ascii_lowercase();
+                utf16.push(if c == '/' { '\\' } else { c });
+            } else if u >= 0x80 {
+                if let Some(c) = char::from_u32(u as u32) {
+                    for lc in c.to_lowercase() {
+                        utf16.push(lc);
+                    }
+                } else {
+                    utf16.push('\0');
+                }
+            } else {
+                utf16.push('\0');
+            }
+        }
+        if needles.iter().any(|n| utf16.contains(n.as_str())) {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Critical Windows OS processes (plus ClearSpace itself) that may NEVER be terminated.
+const PROTECTED_WINDOWS_PROCESSES: &[&str] = &[
+    "system",
+    "registry",
+    "smss",
+    "csrss",
+    "wininit",
+    "services",
+    "lsass",
+    "winlogon",
+    "svchost",
+    "dwm",
+    "explorer",
+    "fontdrvhost",
+    "sihost",
+    "taskhostw",
+    "ctfmon",
+    "conhost",
+    "clearspace",
+];
+
+/// Returns `true` if `exe_name` matches a protected critical Windows process or ClearSpace.
+pub fn is_protected_system_process(exe_name: &str) -> bool {
+    let trimmed = exe_name.trim().to_ascii_lowercase();
+    let stem = trimmed.strip_suffix(".exe").unwrap_or(&trimmed);
+    stem.is_empty() || PROTECTED_WINDOWS_PROCESSES.contains(&stem)
+}
+
+/// Filters live processes strictly to PIDs whose verified executable path resides inside
+/// one of `target_install_dirs`, refusing PID <= 4, `self_pid`, and protected OS processes.
+pub fn filter_target_app_pids(
+    processes: &[(u32, String, Option<std::path::PathBuf>)],
+    target_install_dirs: &[String],
+    self_pid: u32,
+) -> Vec<(u32, String)> {
+    let mut seen_pids = HashSet::new();
+    let mut out = Vec::new();
+    let dirs: Vec<String> = target_install_dirs
+        .iter()
+        .map(|d| normalize_win_dir(d))
+        .filter(|d| !d.is_empty())
+        .collect();
+    if dirs.is_empty() {
+        return out;
+    }
+
+    for (pid, name, opt_path) in processes {
+        if *pid <= 4 || *pid == self_pid || is_protected_system_process(name) {
+            continue;
+        }
+        let Some(ref path) = opt_path else {
+            continue;
+        };
+        let path_str = path.to_string_lossy();
+        let file_name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| format!("{}.exe", name));
+        if is_protected_system_process(&file_name) {
+            continue;
+        }
+        if dirs.iter().any(|d| is_path_same_or_inside(&path_str, d)) && seen_pids.insert(*pid) {
+            out.push((*pid, file_name));
+        }
+    }
+
+    out.sort_by_key(|(pid, _)| *pid);
+    out
+}
+
+/// Joins CLI arguments into a single Win32 command-line parameter string for `ShellExecuteW`,
+/// quoting arguments that contain whitespace or double quotes.
+pub fn join_windows_shell_args(args: &[String]) -> String {
+    let mut parts = Vec::with_capacity(args.len());
+    for arg in args {
+        if arg.is_empty() {
+            parts.push("\"\"".to_string());
+            continue;
+        }
+        let needs_quote = arg
+            .chars()
+            .any(|c| c.is_whitespace() || c == '"');
+        if !needs_quote {
+            parts.push(arg.clone());
+            continue;
+        }
+        let mut quoted = String::with_capacity(arg.len() + 2);
+        quoted.push('"');
+        let mut backslashes = 0usize;
+        for ch in arg.chars() {
+            match ch {
+                '\\' => backslashes += 1,
+                '"' => {
+                    for _ in 0..(backslashes * 2 + 1) {
+                        quoted.push('\\');
+                    }
+                    quoted.push('"');
+                    backslashes = 0;
+                }
+                c => {
+                    for _ in 0..backslashes {
+                        quoted.push('\\');
+                    }
+                    backslashes = 0;
+                    quoted.push(c);
+                }
+            }
+        }
+        for _ in 0..(backslashes * 2) {
+            quoted.push('\\');
+        }
+        quoted.push('"');
+        parts.push(quoted);
+    }
+    parts.join(" ")
 }

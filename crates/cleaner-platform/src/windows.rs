@@ -16,18 +16,22 @@ use crate::common::{
     unique_backup_path, utc_now_iso8601,
 };
 use crate::win_logic::{
-    classify_uninstall_entry, decode_reg_json_to_bytes, encode_reg_bytes_to_json,
-    expand_windows_env_vars, extract_cmd_exe_path, extract_windows_drive_root,
-    is_name_protected, is_systemish_name, parent_windows_dir, parse_recycle_bin_i_file,
-    parse_scheduled_task_xml, parse_service_image_path, resolve_muicache_path,
-    strip_windows_long_prefix, UninstallEntryRecord, UninstallStatus, WindowsResidueMatcher,
+    build_app_match_tokens, classify_uninstall_entry, decode_reg_json_to_bytes,
+    encode_reg_bytes_to_json, expand_windows_env_vars, extract_cmd_exe_path,
+    extract_windows_drive_root, filter_target_app_pids, find_bundled_windows_apps,
+    infer_install_dir, is_name_protected, is_safe_dedicated_install_dir, is_systemish_name,
+    join_windows_shell_args, lnk_bytes_reference_any_dir, parent_windows_dir,
+    parse_recycle_bin_i_file, parse_scheduled_task_xml, parse_service_image_path,
+    parse_uninstall_command, resolve_muicache_path, strip_windows_long_prefix,
+    UninstallEntryRecord, UninstallStatus, WindowsResidueMatcher,
 };
 use cleaner_core::{
-    is_abs_windows_path, is_kernel_protected, is_metadata_reparse, is_path_guard_safe,
-    is_reg_key_guard_safe, is_reg_value_guard_safe, is_symlink_or_reparse, is_unc_path,
-    tree_operation, CleanAction, CleanTier, DriveInfo, EvidenceKind, InstalledApp,
-    PermissionStatus, PlatformAdapter, ResidueScanOptions, ScanEngine, ScanItem, SystemActionKind,
-    SystemActionResult, TokenContext, TreeOpOptions, UndoEntry, UndoJournal,
+    inspect_folder_content, is_abs_windows_path, is_kernel_protected, is_metadata_reparse,
+    is_path_guard_safe, is_reg_key_guard_safe, is_reg_value_guard_safe, is_symlink_or_reparse,
+    is_unc_path, tree_operation, AppArtifactScanResult, CleanAction, CleanTier, DriveInfo,
+    EvidenceKind, InstalledApp, PermissionStatus, PlatformAdapter, ResidueScanOptions, ScanEngine,
+    ScanItem, StopAppProcessesReport, SystemActionKind, SystemActionResult, TokenContext,
+    TreeOpOptions, UndoEntry, UndoJournal, DEFAULT_CONTENT_SAMPLE_LIMIT,
 };
 use std::collections::HashSet;
 use std::ffi::OsStr;
@@ -55,8 +59,8 @@ use windows_sys::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::Shell::{
-    SHEmptyRecycleBinW, SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI,
-    FOF_SILENT, FO_DELETE, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND,
+    SHEmptyRecycleBinW, SHFileOperationW, ShellExecuteW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
+    FOF_NOERRORUI, FOF_SILENT, FO_DELETE, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND,
     SHFILEOPSTRUCTW,
 };
 use winreg::enums::{RegType, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_READ, KEY_WRITE};
@@ -64,6 +68,7 @@ use winreg::{RegKey, RegValue};
 
 const DRIVE_FIXED: u32 = 3;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const SW_SHOWNORMAL: i32 = 1;
 
 /// Native Windows implementation of `PlatformAdapter`.
 #[derive(Debug, Clone)]
@@ -522,18 +527,30 @@ fn collect_uninstall_records(adapter: &WindowsAdapter) -> Vec<UninstallEntryReco
             if display_name.trim().is_empty() {
                 continue;
             }
+            let display_version = read_reg_string(&k, "DisplayVersion");
             let uninstall_string = read_reg_string(&k, "UninstallString");
+            let quiet_uninstall_string = read_reg_string(&k, "QuietUninstallString");
             let install_location = read_reg_string(&k, "InstallLocation");
+            let install_date = read_reg_string(&k, "InstallDate");
             let display_icon = read_reg_string(&k, "DisplayIcon");
             let publisher = read_reg_string(&k, "Publisher");
+            let estimated_size_kb = read_reg_u32(&k, "EstimatedSize") as u64;
+            let parent_key_name = read_reg_string(&k, "ParentKeyName");
+            let parent_display_name = read_reg_string(&k, "ParentDisplayName");
             let system_component = read_reg_u32(&k, "SystemComponent") == 1;
             let is_msi = read_reg_u32(&k, "WindowsInstaller") == 1;
             records.push(UninstallEntryRecord {
                 display_name,
+                display_version,
                 uninstall_string,
+                quiet_uninstall_string,
                 install_location,
+                install_date,
                 display_icon,
                 publisher,
+                estimated_size_kb,
+                parent_key_name,
+                parent_display_name,
                 system_component,
                 is_msi,
                 reg_full_name: format!(r"{}\{}", full_root, key_name),
@@ -605,7 +622,7 @@ fn enumerate_process_names_only() -> Vec<String> {
     names
 }
 
-fn enumerate_processes_raw() -> Vec<(String, Option<PathBuf>)> {
+fn enumerate_processes_raw() -> Vec<(u32, String, Option<PathBuf>)> {
     let mut out = Vec::new();
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -617,6 +634,7 @@ fn enumerate_processes_raw() -> Vec<(String, Option<PathBuf>)> {
 
         if Process32FirstW(snap, &mut entry) != 0 {
             loop {
+                let pid = entry.th32ProcessID;
                 let raw_name = utf16_buf_to_string(&entry.szExeFile);
                 let name = raw_name
                     .strip_suffix(".exe")
@@ -625,7 +643,7 @@ fn enumerate_processes_raw() -> Vec<(String, Option<PathBuf>)> {
                     .to_string();
 
                 let mut full_path = None;
-                let hproc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, entry.th32ProcessID);
+                let hproc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
                 if !hproc.is_null() {
                     let mut buf = vec![0u16; 1024];
                     let mut size = buf.len() as u32;
@@ -639,7 +657,7 @@ fn enumerate_processes_raw() -> Vec<(String, Option<PathBuf>)> {
                 }
 
                 if !name.is_empty() {
-                    out.push((name, full_path));
+                    out.push((pid, name, full_path));
                 }
 
                 if Process32NextW(snap, &mut entry) == 0 {
@@ -1039,7 +1057,7 @@ impl PlatformAdapter for WindowsAdapter {
     fn running_process_paths(&self) -> Vec<PathBuf> {
         let mut seen = HashSet::new();
         let mut paths = Vec::new();
-        for (_, opt_path) in enumerate_processes_raw() {
+        for (_, _, opt_path) in enumerate_processes_raw() {
             if let Some(p) = opt_path {
                 let key = p.to_string_lossy().to_lowercase();
                 if seen.insert(key) {
@@ -1051,30 +1069,229 @@ impl PlatformAdapter for WindowsAdapter {
     }
 
     fn list_installed_apps(&self) -> Vec<InstalledApp> {
-        let mut apps = Vec::new();
-        let mut seen = HashSet::new();
-        for rec in collect_uninstall_records(self) {
-            let key = rec.display_name.to_lowercase();
-            if seen.insert(key) {
-                apps.push(InstalledApp {
-                    name: rec.display_name,
-                    identifier: None,
-                    publisher: if rec.publisher.is_empty() {
-                        None
-                    } else {
-                        Some(rec.publisher)
-                    },
-                    install_location: if rec.install_location.is_empty() {
-                        None
-                    } else {
-                        Some(rec.install_location)
-                    },
-                    source: "UninstallRegistry".to_string(),
-                });
+        let (apps, _) = collect_installed_apps_and_links(self);
+        apps
+    }
+
+    fn launch_official_uninstaller(&self, app: &InstalledApp) -> Result<String, String> {
+        let raw_cmd = app
+            .uninstall_command
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "No official uninstall command registered for this app.".to_string())?;
+
+        let expanded = self.expand_env(raw_cmd);
+        let (mut exe, args) = parse_uninstall_command(&expanded, &path_exists_no_unc)
+            .ok_or_else(|| format!("Failed to parse uninstall command: {}", expanded))?;
+
+        if exe.eq_ignore_ascii_case("msiexec") || exe.eq_ignore_ascii_case("msiexec.exe") {
+            let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+            let msi = PathBuf::from(sys_root).join("System32").join("msiexec.exe");
+            if msi.is_file() {
+                exe = msi.to_string_lossy().to_string();
             }
         }
-        apps.sort_by_key(|a| a.name.to_lowercase());
-        apps
+
+        let work_dir = std::env::temp_dir();
+        match Command::new(&exe)
+            .args(&args)
+            .current_dir(&work_dir)
+            .spawn()
+        {
+            Ok(_) => Ok(format!("Launched official uninstaller for {}", app.name)),
+            Err(err) if err.raw_os_error() == Some(740) => {
+                // ERROR_ELEVATION_REQUIRED: invoke ShellExecuteW("runas") directly (no PowerShell startup lag).
+                let verb_w = to_wide_null("runas");
+                let exe_w = to_wide_null(&exe);
+                let params_joined = join_windows_shell_args(&args);
+                let params_w = if params_joined.is_empty() {
+                    None
+                } else {
+                    Some(to_wide_null(&params_joined))
+                };
+                let dir_w = to_wide_null(&work_dir.to_string_lossy());
+                let rc = unsafe {
+                    ShellExecuteW(
+                        ptr::null_mut(),
+                        verb_w.as_ptr(),
+                        exe_w.as_ptr(),
+                        params_w.as_ref().map_or(ptr::null(), |v| v.as_ptr()),
+                        dir_w.as_ptr(),
+                        SW_SHOWNORMAL,
+                    )
+                };
+                let code = rc as isize;
+                if code > 32 {
+                    Ok(format!(
+                        "Requested elevated launch of official uninstaller for {}",
+                        app.name
+                    ))
+                } else if code == 5 {
+                    Err("Elevated launch was cancelled or access was denied (UAC).".to_string())
+                } else {
+                    Err(format!(
+                        "ShellExecuteW failed to launch uninstaller '{}' (code {}).",
+                        exe, code
+                    ))
+                }
+            }
+            Err(err) => Err(format!("Failed to launch uninstaller '{}': {}", exe, err)),
+        }
+    }
+
+    fn scan_app_artifacts(
+        &self,
+        app: &InstalledApp,
+        include_bundled: bool,
+        selected_bundled_ids: &[String],
+    ) -> AppArtifactScanResult {
+        scan_windows_app_artifacts(self, app, include_bundled, selected_bundled_ids)
+    }
+
+    fn stop_app_processes(
+        &self,
+        app: &InstalledApp,
+        bundled_apps: &[InstalledApp],
+    ) -> Result<StopAppProcessesReport, String> {
+        if app.is_protected || app.is_system_component {
+            return Err(format!(
+                "Refusing to stop processes for protected/system app '{}'.",
+                app.name
+            ));
+        }
+
+        let ctx = self.build_token_context(None);
+        let mut install_dirs: Vec<String> = Vec::new();
+        let mut seen_dirs = HashSet::new();
+        for candidate in std::iter::once(app).chain(bundled_apps.iter()) {
+            if candidate.is_protected || candidate.is_system_component {
+                continue;
+            }
+            if let Some(ref loc) = candidate.install_location {
+                if is_safe_dedicated_install_dir(loc, &ctx)
+                    && seen_dirs.insert(loc.trim_end_matches('\\').to_ascii_lowercase())
+                {
+                    install_dirs.push(loc.trim_end_matches('\\').to_string());
+                }
+            }
+        }
+        if install_dirs.is_empty() {
+            return Ok(StopAppProcessesReport::default());
+        }
+
+        let mut report = StopAppProcessesReport::default();
+        let elevated = self.is_elevated();
+
+        // 1. Stop any running Windows services whose ImagePath lies inside install_dirs.
+        let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+        if let Ok(svc_root) =
+            hklm.open_subkey_with_flags(r"SYSTEM\CurrentControlSet\Services", KEY_READ)
+        {
+            for svc_name in svc_root.enum_keys().flatten() {
+                let Ok(svc_key) = svc_root.open_subkey_with_flags(&svc_name, KEY_READ) else {
+                    continue;
+                };
+                let image_path = self.expand_env(&read_reg_string(&svc_key, "ImagePath"));
+                let Some(exe) =
+                    parse_service_image_path(&image_path, &sys_root, &path_exists_no_unc)
+                else {
+                    continue;
+                };
+                let exe_l = exe.to_ascii_lowercase();
+                let in_target = install_dirs.iter().any(|dir| {
+                    let dl = dir.to_ascii_lowercase();
+                    exe_l == dl || exe_l.starts_with(&format!(r"{}\", dl))
+                });
+                if !in_target || !is_service_running(&svc_name) {
+                    continue;
+                }
+                match Command::new("sc.exe")
+                    .args(["stop", &svc_name])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output()
+                {
+                    Ok(out) if out.status.success() => {}
+                    Ok(out) => {
+                        let detail = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                        let hint = if !elevated {
+                            " (may require Administrator privileges)"
+                        } else {
+                            ""
+                        };
+                        report.failed.push(format!(
+                            "Service {}: {}{}",
+                            svc_name,
+                            if detail.is_empty() {
+                                format!("exit {}", out.status)
+                            } else {
+                                detail
+                            },
+                            hint
+                        ));
+                    }
+                    Err(e) => {
+                        report.failed.push(format!("Service {}: {}", svc_name, e));
+                    }
+                }
+            }
+        }
+
+        // 2. Terminate verified target PIDs inside install_dirs.
+        let self_pid = std::process::id();
+        let targets = filter_target_app_pids(&enumerate_processes_raw(), &install_dirs, self_pid);
+        for (pid, name) in targets {
+            let pid_str = pid.to_string();
+            match Command::new("taskkill.exe")
+                .args(["/PID", &pid_str, "/T", "/F"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+            {
+                Ok(out) if out.status.success() => {
+                    report.stopped_pids.push(pid);
+                    if !report.stopped_names.contains(&name) {
+                        report.stopped_names.push(name);
+                    }
+                }
+                Ok(out) if out.status.code() == Some(128) => {
+                    // Process already exited before taskkill ran.
+                }
+                Ok(out) => {
+                    let detail = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    let hint = if !elevated {
+                        " (may require Administrator privileges)"
+                    } else {
+                        ""
+                    };
+                    report.failed.push(format!(
+                        "{} (PID {}): {}{}",
+                        name,
+                        pid,
+                        if detail.is_empty() {
+                            format!("exit {}", out.status)
+                        } else {
+                            detail
+                        },
+                        hint
+                    ));
+                }
+                Err(e) => {
+                    report.failed.push(format!("{} (PID {}): {}", name, pid, e));
+                }
+            }
+        }
+
+        // 3. Give the OS a moment to release file handles, then check for survivors.
+        std::thread::sleep(std::time::Duration::from_millis(450));
+        let survivors = filter_target_app_pids(&enumerate_processes_raw(), &install_dirs, self_pid);
+        for (_, name) in survivors {
+            if !report.still_running.contains(&name) {
+                report.still_running.push(name);
+            }
+        }
+
+        Ok(report)
     }
 
     fn scan_residue(&self, opts: &ResidueScanOptions) -> Vec<ScanItem> {
@@ -1261,10 +1478,16 @@ impl PlatformAdapter for WindowsAdapter {
         for rec in &uninstall_records {
             let expanded_rec = UninstallEntryRecord {
                 display_name: rec.display_name.clone(),
+                display_version: rec.display_version.clone(),
                 uninstall_string: self.expand_env(&rec.uninstall_string),
+                quiet_uninstall_string: self.expand_env(&rec.quiet_uninstall_string),
                 install_location: self.expand_env(&rec.install_location),
+                install_date: rec.install_date.clone(),
                 display_icon: self.expand_env(&rec.display_icon),
                 publisher: rec.publisher.clone(),
+                estimated_size_kb: rec.estimated_size_kb,
+                parent_key_name: rec.parent_key_name.clone(),
+                parent_display_name: rec.parent_display_name.clone(),
                 system_component: rec.system_component,
                 is_msi: rec.is_msi,
                 reg_full_name: rec.reg_full_name.clone(),
@@ -2251,5 +2474,1084 @@ impl PlatformAdapter for WindowsAdapter {
             }
             other => Err(format!("unsupported undo entry kind: {}", other)),
         }
+    }
+}
+
+fn app_richness_score(app: &InstalledApp) -> u8 {
+    let mut score = 0u8;
+    if app.install_location.as_ref().is_some_and(|s| !s.is_empty()) {
+        score += 4;
+    }
+    if app.uninstall_command.as_ref().is_some_and(|s| !s.is_empty()) {
+        score += 2;
+    }
+    if app.version.as_ref().is_some_and(|s| !s.is_empty()) {
+        score += 1;
+    }
+    if app.estimated_bytes > 0 {
+        score += 1;
+    }
+    score
+}
+
+fn is_windows_protected_app(
+    rec: &UninstallEntryRecord,
+    install_location: Option<&str>,
+    ctx: &TokenContext,
+) -> bool {
+    let lower_name = rec.display_name.to_ascii_lowercase();
+    if lower_name == "clearspace" {
+        return true;
+    }
+    if let Some(loc) = install_location {
+        let p = Path::new(loc);
+        if is_kernel_protected(p) || !is_path_guard_safe(p, Some(ctx)) {
+            return true;
+        }
+        if let Some(ref self_dir) = ctx.app_self_dir {
+            let loc_l = loc.trim_end_matches('\\').to_ascii_lowercase();
+            let self_l = self_dir.trim_end_matches('\\').to_ascii_lowercase();
+            if !self_l.is_empty()
+                && (self_l == loc_l || self_l.starts_with(&format!(r"{}\", loc_l)))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn collect_installed_apps_and_links(
+    adapter: &WindowsAdapter,
+) -> (Vec<InstalledApp>, Vec<(String, String, String)>) {
+    let ctx = adapter.build_token_context(None);
+    let raw_records = collect_uninstall_records(adapter);
+    let running_paths: Vec<String> = adapter
+        .running_process_paths()
+        .into_iter()
+        .map(|p| p.to_string_lossy().to_ascii_lowercase())
+        .collect();
+
+    let mut parent_links = Vec::new();
+    let mut dedup_map: std::collections::HashMap<String, InstalledApp> =
+        std::collections::HashMap::new();
+
+    for rec in raw_records {
+        let expanded_rec = UninstallEntryRecord {
+            display_name: rec.display_name.clone(),
+            display_version: rec.display_version.clone(),
+            uninstall_string: adapter.expand_env(&rec.uninstall_string),
+            quiet_uninstall_string: adapter.expand_env(&rec.quiet_uninstall_string),
+            install_location: adapter.expand_env(&rec.install_location),
+            install_date: rec.install_date.clone(),
+            display_icon: adapter.expand_env(&rec.display_icon),
+            publisher: rec.publisher.clone(),
+            estimated_size_kb: rec.estimated_size_kb,
+            parent_key_name: rec.parent_key_name.clone(),
+            parent_display_name: rec.parent_display_name.clone(),
+            system_component: rec.system_component,
+            is_msi: rec.is_msi,
+            reg_full_name: rec.reg_full_name.clone(),
+        };
+
+        let install_location = infer_install_dir(
+            &expanded_rec,
+            &path_exists_no_unc,
+            &dir_exists_no_unc,
+            &ctx,
+        );
+        let is_running = install_location
+            .as_deref()
+            .is_some_and(|dir| has_live_prefix(dir, &running_paths));
+        let is_sys = expanded_rec.system_component
+            || is_systemish_name(&expanded_rec.display_name)
+                && expanded_rec
+                    .publisher
+                    .to_ascii_lowercase()
+                    .contains("microsoft");
+        let is_protected =
+            is_windows_protected_app(&expanded_rec, install_location.as_deref(), &ctx);
+
+        let app = InstalledApp {
+            id: expanded_rec.reg_full_name.clone(),
+            name: expanded_rec.display_name.clone(),
+            identifier: None,
+            publisher: if expanded_rec.publisher.trim().is_empty() {
+                None
+            } else {
+                Some(expanded_rec.publisher.trim().to_string())
+            },
+            version: if expanded_rec.display_version.trim().is_empty() {
+                None
+            } else {
+                Some(expanded_rec.display_version.trim().to_string())
+            },
+            install_location: install_location.clone(),
+            uninstall_command: if expanded_rec.uninstall_string.trim().is_empty() {
+                None
+            } else {
+                Some(expanded_rec.uninstall_string.trim().to_string())
+            },
+            quiet_uninstall_command: if expanded_rec.quiet_uninstall_string.trim().is_empty() {
+                None
+            } else {
+                Some(expanded_rec.quiet_uninstall_string.trim().to_string())
+            },
+            install_date: if expanded_rec.install_date.trim().is_empty() {
+                None
+            } else {
+                Some(expanded_rec.install_date.trim().to_string())
+            },
+            estimated_bytes: expanded_rec.estimated_size_kb.saturating_mul(1024),
+            registry_key: Some(expanded_rec.reg_full_name.clone()),
+            is_system_component: is_sys,
+            is_protected,
+            is_running,
+            source: "UninstallRegistry".to_string(),
+        };
+
+        if !expanded_rec.parent_key_name.trim().is_empty()
+            || !expanded_rec.parent_display_name.trim().is_empty()
+        {
+            parent_links.push((
+                app.id.clone(),
+                expanded_rec.parent_key_name.clone(),
+                expanded_rec.parent_display_name.clone(),
+            ));
+        }
+
+        let dedup_key = format!(
+            "{}|{}",
+            app.name.trim().to_ascii_lowercase(),
+            app.install_location
+                .as_deref()
+                .unwrap_or("")
+                .trim_end_matches('\\')
+                .to_ascii_lowercase()
+        );
+        match dedup_map.get(&dedup_key) {
+            Some(existing) if app_richness_score(existing) >= app_richness_score(&app) => {}
+            _ => {
+                dedup_map.insert(dedup_key, app);
+            }
+        }
+    }
+
+    let mut apps: Vec<InstalledApp> = dedup_map.into_values().collect();
+    apps.sort_by_key(|a| a.name.to_ascii_lowercase());
+    (apps, parent_links)
+}
+
+fn collect_shortcut_entries(
+    dir: &Path,
+    depth: usize,
+    max_depth: usize,
+    profile: &crate::win_logic::AppMatchProfile,
+    ctx: &TokenContext,
+    seen_paths: &mut HashSet<String>,
+    blocked_items: &mut Vec<String>,
+    out: &mut Vec<(PathBuf, bool, u64, String)>,
+) {
+    if depth > max_depth || !matches!(is_symlink_or_reparse(dir), Ok(false)) || !dir.is_dir() {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if is_metadata_reparse(&meta) {
+            continue;
+        }
+        let fname = entry.file_name().to_string_lossy().to_string();
+        if meta.is_dir() {
+            let full_str = p.to_string_lossy().to_string();
+            if depth >= 1 && profile.matches_exact_name(&fname) {
+                if is_kernel_protected(&p) || !is_path_guard_safe(&p, Some(ctx)) {
+                    blocked_items.push(full_str);
+                } else if seen_paths.insert(full_str.to_ascii_lowercase()) {
+                    let tr = tree_operation(&p, &TreeOpOptions::default(), Some(ctx));
+                    out.push((
+                        p,
+                        true,
+                        tr.bytes,
+                        format!("Start Menu folder matches app name: {}", fname),
+                    ));
+                }
+                continue;
+            }
+            collect_shortcut_entries(
+                &p,
+                depth + 1,
+                max_depth,
+                profile,
+                ctx,
+                seen_paths,
+                blocked_items,
+                out,
+            );
+            continue;
+        }
+        if !meta.is_file() || !fname.to_ascii_lowercase().ends_with(".lnk") {
+            continue;
+        }
+        let stem = fname[..fname.len() - 4].to_string();
+        let target_hit = fs::read(&p)
+            .ok()
+            .is_some_and(|bytes| lnk_bytes_reference_any_dir(&bytes, &profile.install_dirs_lower));
+        let name_hit = profile.matches_exact_name(&stem);
+        if !target_hit && !name_hit {
+            continue;
+        }
+        let full_str = p.to_string_lossy().to_string();
+        if is_kernel_protected(&p) || !is_path_guard_safe(&p, Some(ctx)) {
+            blocked_items.push(full_str);
+            continue;
+        }
+        if seen_paths.insert(full_str.to_ascii_lowercase()) {
+            let ev = if target_hit {
+                "Shortcut target points inside app install directory".to_string()
+            } else {
+                format!("Shortcut name matches app: {}", stem)
+            };
+            out.push((p, false, meta.len(), ev));
+        }
+    }
+}
+
+fn action_sort_rank(action: CleanAction) -> u8 {
+    match action {
+        CleanAction::Service => 0,
+        CleanAction::Task => 1,
+        CleanAction::RegValue => 2,
+        CleanAction::RegKey => 3,
+        CleanAction::File => 4,
+        CleanAction::Folder => 5,
+        _ => 6,
+    }
+}
+
+fn scan_windows_app_artifacts(
+    adapter: &WindowsAdapter,
+    target: &InstalledApp,
+    include_bundled: bool,
+    selected_bundled_ids: &[String],
+) -> AppArtifactScanResult {
+    let start = std::time::Instant::now();
+    let ctx = adapter.build_token_context(None);
+    let (all_apps, parent_links) = collect_installed_apps_and_links(adapter);
+
+    // Prefer the richest live record when target comes from UI cache.
+    let resolved_target = all_apps
+        .iter()
+        .find(|a| !target.id.is_empty() && a.id.eq_ignore_ascii_case(&target.id))
+        .unwrap_or(target);
+
+    let bundled_apps = find_bundled_windows_apps(resolved_target, &all_apps, &parent_links);
+
+    let mut active_targets: Vec<&InstalledApp> = vec![resolved_target];
+    if include_bundled {
+        let sel_set: HashSet<String> = selected_bundled_ids
+            .iter()
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
+        for b in &bundled_apps {
+            let pick = if sel_set.is_empty() {
+                b.high_confidence
+            } else {
+                sel_set.contains(&b.app.id.to_ascii_lowercase())
+            };
+            if pick {
+                if let Some(found) = all_apps
+                    .iter()
+                    .find(|a| a.id.eq_ignore_ascii_case(&b.app.id))
+                {
+                    active_targets.push(found);
+                }
+            }
+        }
+    }
+
+    let active_ids: HashSet<String> = active_targets
+        .iter()
+        .map(|a| a.id.to_ascii_lowercase())
+        .collect();
+    let unrelated_apps: Vec<&InstalledApp> = all_apps
+        .iter()
+        .filter(|a| !active_ids.contains(&a.id.to_ascii_lowercase()))
+        .collect();
+    let profile = build_app_match_tokens(&active_targets, &unrelated_apps);
+
+    // Detect running processes belonging to the target app(s).
+    let mut running_processes = Vec::new();
+    for proc_path in adapter.running_process_paths() {
+        let p_str = proc_path.to_string_lossy().to_string();
+        let dir_hit = profile.path_under_install_dirs(&p_str);
+        let stem_hit = proc_path
+            .file_stem()
+            .is_some_and(|s| profile.exe_stems.contains(&s.to_string_lossy().to_ascii_lowercase()));
+        if dir_hit || stem_hit {
+            if let Some(name) = proc_path.file_name() {
+                let n = name.to_string_lossy().to_string();
+                if !running_processes.contains(&n) {
+                    running_processes.push(n);
+                }
+            }
+        }
+    }
+
+    let mut items: Vec<ScanItem> = Vec::new();
+    let mut recommended_ids: Vec<String> = Vec::new();
+    let mut blocked_items: Vec<String> = Vec::new();
+    let mut seen_paths: HashSet<String> = HashSet::new();
+    let mut seen_reg_keys: HashSet<String> = HashSet::new();
+
+    let target_is_protected = active_targets
+        .iter()
+        .any(|a| a.is_protected || a.is_system_component);
+
+    // Helper closure for recommending actionable high-confidence non-protected items
+    let maybe_recommend = |id: &str,
+                           ev_kind: EvidenceKind,
+                           rec_ids: &mut Vec<String>| {
+        if !target_is_protected
+            && matches!(ev_kind, EvidenceKind::PathLinked | EvidenceKind::DeadPath)
+        {
+            rec_ids.push(id.to_string());
+        }
+    };
+
+    // 1. Install directories
+    for app in &active_targets {
+        let Some(ref loc) = app.install_location else {
+            continue;
+        };
+        let p = Path::new(loc);
+        if !p.exists() || !matches!(is_symlink_or_reparse(p), Ok(false)) {
+            continue;
+        }
+        if is_kernel_protected(p) || !is_path_guard_safe(p, Some(&ctx)) {
+            blocked_items.push(loc.clone());
+            continue;
+        }
+        if !seen_paths.insert(loc.to_ascii_lowercase()) {
+            continue;
+        }
+        let tr = tree_operation(p, &TreeOpOptions::default(), Some(&ctx));
+        let (age_days, last_write_ticks) = dir_age_days_top_level(p);
+        let loc_lower = loc.to_ascii_lowercase();
+        let needs_admin = loc_lower.contains(r"\program files")
+            || loc_lower.contains(r"\programdata\");
+        let id = format!("app_dir:{}", loc_lower);
+        maybe_recommend(&id, EvidenceKind::PathLinked, &mut recommended_ids);
+        items.push(ScanItem {
+            id,
+            app: app.name.clone(),
+            category: "InstallDir".to_string(),
+            group_key: format!("app:{}", app.id),
+            desc: format!("Install directory: {}", app.name),
+            path: loc.clone(),
+            bytes: tr.bytes,
+            files: tr.files,
+            age_days,
+            last_write_ticks,
+            needs_admin,
+            evidence_kind: EvidenceKind::PathLinked,
+            evidence: "Registered installation directory".to_string(),
+            impact: "Moves the installation folder to Recycle Bin (restorable).".to_string(),
+            action: CleanAction::Folder,
+            tier: CleanTier::PromptCard,
+            engine: ScanEngine::Residue,
+            under_program_files: loc_lower.contains(r"\program files"),
+            live_refs: !running_processes.is_empty(),
+            ..ScanItem::default()
+        });
+    }
+
+    // 2. AppData / ProgramData / Programs / Temp (1-level and 2-level Vendor\Product)
+    let appdata_roots: Vec<(Option<&str>, bool)> = vec![
+        (ctx.local.as_deref(), false),
+        (ctx.roaming.as_deref(), false),
+        (ctx.program_data.as_deref(), true),
+        (ctx.temp.as_deref(), false),
+    ];
+    let mut scan_roots: Vec<(PathBuf, bool)> = Vec::new();
+    let mut seen_roots = HashSet::new();
+    for (opt, admin) in appdata_roots {
+        if let Some(s) = opt {
+            if seen_roots.insert(s.to_ascii_lowercase()) {
+                scan_roots.push((PathBuf::from(s), admin));
+            }
+        }
+    }
+    if let Some(ref local) = ctx.local {
+        let progs = PathBuf::from(local).join("Programs");
+        let key = progs.to_string_lossy().to_ascii_lowercase();
+        if progs.is_dir() && seen_roots.insert(key) {
+            scan_roots.push((progs, false));
+        }
+    }
+
+    let mut matched_data_dirs: Vec<(PathBuf, bool, String)> = Vec::new();
+    for (root, needs_admin) in scan_roots {
+        for (leaf, dir_path) in list_top_non_reparse_dirs(&root) {
+            let full_str = dir_path.to_string_lossy().to_string();
+            let full_l = full_str.to_ascii_lowercase();
+            if seen_paths.contains(&full_l) {
+                continue;
+            }
+            if profile.matches_exact_name(&leaf) {
+                if is_kernel_protected(&dir_path) || !is_path_guard_safe(&dir_path, Some(&ctx)) {
+                    blocked_items.push(full_str);
+                    continue;
+                }
+                if seen_paths.insert(full_l) {
+                    matched_data_dirs.push((
+                        dir_path,
+                        needs_admin,
+                        format!("Folder name matches target app: {}", leaf),
+                    ));
+                }
+                continue;
+            }
+            // Check 2-level Vendor\Product folders without recursing into protected chat roots
+            if is_kernel_protected(&dir_path) || is_name_protected(&leaf) {
+                continue;
+            }
+            for (child_leaf, child_path) in list_top_non_reparse_dirs(&dir_path) {
+                if !profile.matches_vendor_product(&leaf, &child_leaf) {
+                    continue;
+                }
+                let c_str = child_path.to_string_lossy().to_string();
+                let c_l = c_str.to_ascii_lowercase();
+                if seen_paths.contains(&c_l) {
+                    continue;
+                }
+                if is_kernel_protected(&child_path) || !is_path_guard_safe(&child_path, Some(&ctx))
+                {
+                    blocked_items.push(c_str);
+                    continue;
+                }
+                if seen_paths.insert(c_l) {
+                    matched_data_dirs.push((
+                        child_path,
+                        needs_admin,
+                        format!("Subfolder matches target app: {}\\{}", leaf, child_leaf),
+                    ));
+                }
+            }
+        }
+    }
+
+    for (dir_path, needs_admin, mut evidence) in matched_data_dirs {
+        let tr = tree_operation(&dir_path, &TreeOpOptions::default(), Some(&ctx));
+        if tr.files == 0 && tr.bytes == 0 {
+            continue;
+        }
+        let (age_days, last_write_ticks) = dir_age_days_top_level(&dir_path);
+        let content = inspect_folder_content(&dir_path, DEFAULT_CONTENT_SAMPLE_LIMIT);
+        let mut ev_kind = EvidenceKind::NameOnly;
+        if content.has_user_data {
+            ev_kind = EvidenceKind::UserData;
+            evidence.push_str(&format!(
+                " [Content Alert: user files detected, e.g. {}]",
+                content.first_user_ext
+            ));
+        }
+        let full_str = dir_path.to_string_lossy().to_string();
+        let leaf = dir_path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| full_str.clone());
+        let id = format!("app_data:{}", full_str.to_ascii_lowercase());
+        // NameOnly AppData folders and UserData folders stay unchecked unless user opts in.
+        items.push(ScanItem {
+            id,
+            app: resolved_target.name.clone(),
+            category: "AppData".to_string(),
+            group_key: format!("app:{}", resolved_target.id),
+            desc: format!("App data/cache folder: {}", leaf),
+            path: full_str,
+            bytes: tr.bytes,
+            files: tr.files,
+            age_days,
+            last_write_ticks,
+            needs_admin,
+            evidence_kind: ev_kind,
+            evidence,
+            impact: "Moves this data/cache folder to Recycle Bin (restorable).".to_string(),
+            action: CleanAction::Folder,
+            tier: CleanTier::PromptCard,
+            engine: ScanEngine::Residue,
+            ..ScanItem::default()
+        });
+    }
+
+    // 3. Shortcuts (User/Public Desktop & Start Menu Programs)
+    let mut shortcut_roots = Vec::new();
+    if let Some(ref prof) = ctx.profile {
+        shortcut_roots.push((PathBuf::from(prof).join("Desktop"), false));
+    }
+    if let Some(ref roaming) = ctx.roaming {
+        shortcut_roots.push((
+            PathBuf::from(roaming).join(r"Microsoft\Windows\Start Menu\Programs"),
+            false,
+        ));
+    }
+    if let Ok(pub_dir) = std::env::var("PUBLIC") {
+        shortcut_roots.push((PathBuf::from(pub_dir).join("Desktop"), true));
+    }
+    if let Some(ref pd) = ctx.program_data {
+        shortcut_roots.push((
+            PathBuf::from(pd).join(r"Microsoft\Windows\Start Menu\Programs"),
+            true,
+        ));
+    }
+
+    let mut shortcut_hits = Vec::new();
+    for (root, needs_admin) in shortcut_roots {
+        let mut local_hits = Vec::new();
+        collect_shortcut_entries(
+            &root,
+            0,
+            3,
+            &profile,
+            &ctx,
+            &mut seen_paths,
+            &mut blocked_items,
+            &mut local_hits,
+        );
+        for (p, is_dir, bytes, ev) in local_hits {
+            shortcut_hits.push((p, is_dir, bytes, needs_admin, ev));
+        }
+    }
+    for (p, is_dir, bytes, needs_admin, ev) in shortcut_hits {
+        let full_str = p.to_string_lossy().to_string();
+        let leaf = p
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| full_str.clone());
+        let ev_kind = if ev.contains("install directory") {
+            EvidenceKind::PathLinked
+        } else {
+            EvidenceKind::NameOnly
+        };
+        let id = format!("app_lnk:{}", full_str.to_ascii_lowercase());
+        maybe_recommend(&id, ev_kind, &mut recommended_ids);
+        items.push(ScanItem {
+            id,
+            app: resolved_target.name.clone(),
+            category: "Shortcut".to_string(),
+            group_key: format!("app:{}", resolved_target.id),
+            desc: format!("Shortcut: {}", leaf),
+            path: full_str,
+            bytes,
+            files: 1,
+            needs_admin,
+            evidence_kind: ev_kind,
+            evidence: ev,
+            impact: "Moves this shortcut to Recycle Bin (restorable).".to_string(),
+            action: if is_dir {
+                CleanAction::Folder
+            } else {
+                CleanAction::File
+            },
+            tier: CleanTier::PromptCard,
+            engine: ScanEngine::Residue,
+            ..ScanItem::default()
+        });
+    }
+
+    // 4a. Uninstall registry entries for active targets
+    for app in &active_targets {
+        let Some(ref reg_full) = app.registry_key else {
+            continue;
+        };
+        if !seen_reg_keys.insert(reg_full.to_ascii_lowercase()) {
+            continue;
+        }
+        if !is_reg_key_guard_safe(reg_full) {
+            blocked_items.push(reg_full.clone());
+            continue;
+        }
+        let is_lm = reg_full
+            .to_ascii_uppercase()
+            .starts_with("HKEY_LOCAL_MACHINE\\");
+        let id = format!("app_unin:{}", reg_full.to_ascii_lowercase());
+        maybe_recommend(&id, EvidenceKind::PathLinked, &mut recommended_ids);
+        items.push(ScanItem {
+            id,
+            app: app.name.clone(),
+            category: "UninstallEntry".to_string(),
+            group_key: format!("app:{}", app.id),
+            desc: format!("Uninstall registry key: {}", app.name),
+            path: reg_full.clone(),
+            needs_admin: is_lm,
+            evidence_kind: EvidenceKind::PathLinked,
+            evidence: "App registration entry in Windows Uninstall list".to_string(),
+            impact: "Exports a .reg backup before removing this uninstall entry.".to_string(),
+            action: CleanAction::RegKey,
+            tier: CleanTier::PromptCard,
+            engine: ScanEngine::Residue,
+            reg_full_name: Some(reg_full.clone()),
+            ..ScanItem::default()
+        });
+    }
+
+    // 4b. App Paths registry keys pointing inside target install dirs
+    let mut app_path_roots: Vec<(RegKey, String, String, bool)> = vec![
+        (
+            RegKey::predef(HKEY_LOCAL_MACHINE),
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths".to_string(),
+            r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths".to_string(),
+            true,
+        ),
+        (
+            RegKey::predef(HKEY_LOCAL_MACHINE),
+            r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\App Paths".to_string(),
+            r"HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\App Paths"
+                .to_string(),
+            true,
+        ),
+    ];
+    if let Some((user_hive, user_name)) = adapter.effective_user_hive() {
+        app_path_roots.push((
+            user_hive,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths".to_string(),
+            format!(
+                r"{}\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths",
+                user_name
+            ),
+            false,
+        ));
+    }
+    for (hive, sub, full_root, needs_admin) in app_path_roots {
+        let Ok(root) = hive.open_subkey_with_flags(&sub, KEY_READ) else {
+            continue;
+        };
+        for key_name in root.enum_keys().flatten() {
+            let Ok(k) = root.open_subkey_with_flags(&key_name, KEY_READ) else {
+                continue;
+            };
+            let val = adapter.expand_env(&read_reg_string(&k, ""));
+            let cleaned = val.trim().trim_matches('"');
+            if !is_abs_windows_path(cleaned) || !profile.path_under_install_dirs(cleaned) {
+                continue;
+            }
+            let full_key = format!(r"{}\{}", full_root, key_name);
+            if !seen_reg_keys.insert(full_key.to_ascii_lowercase()) {
+                continue;
+            }
+            if !is_reg_key_guard_safe(&full_key) {
+                blocked_items.push(full_key);
+                continue;
+            }
+            let id = format!("app_regpath:{}", full_key.to_ascii_lowercase());
+            maybe_recommend(&id, EvidenceKind::PathLinked, &mut recommended_ids);
+            items.push(ScanItem {
+                id,
+                app: resolved_target.name.clone(),
+                category: "Registry".to_string(),
+                group_key: format!("app:{}", resolved_target.id),
+                desc: format!("App Paths registration: {}", key_name),
+                path: full_key.clone(),
+                needs_admin,
+                evidence_kind: EvidenceKind::PathLinked,
+                evidence: format!("Points to {}", cleaned),
+                impact: "Exports a .reg backup before removing.".to_string(),
+                action: CleanAction::RegKey,
+                tier: CleanTier::PromptCard,
+                engine: ScanEngine::Residue,
+                reg_full_name: Some(full_key),
+                ..ScanItem::default()
+            });
+        }
+    }
+
+    // 4c. Software registry keys (4+-segment safe deletion; 3-segment exact keys informational only)
+    let mut sw_roots: Vec<(RegKey, String, String, bool)> = vec![
+        (
+            RegKey::predef(HKEY_LOCAL_MACHINE),
+            "SOFTWARE".to_string(),
+            r"HKEY_LOCAL_MACHINE\SOFTWARE".to_string(),
+            true,
+        ),
+        (
+            RegKey::predef(HKEY_LOCAL_MACHINE),
+            r"SOFTWARE\WOW6432Node".to_string(),
+            r"HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node".to_string(),
+            true,
+        ),
+    ];
+    if let Some((user_hive, user_name)) = adapter.effective_user_hive() {
+        sw_roots.push((
+            user_hive,
+            "SOFTWARE".to_string(),
+            format!(r"{}\SOFTWARE", user_name),
+            false,
+        ));
+    }
+    for (hive, sub, full_root, needs_admin) in sw_roots {
+        let Ok(root) = hive.open_subkey_with_flags(&sub, KEY_READ) else {
+            continue;
+        };
+        for vendor in root.enum_keys().flatten() {
+            let v_lower = vendor.to_ascii_lowercase();
+            if matches!(
+                v_lower.as_str(),
+                "microsoft" | "windows" | "classes" | "policies" | "wow6432node" | "clients"
+            ) {
+                continue;
+            }
+            let full_vendor = format!(r"{}\{}", full_root, vendor);
+            if profile.matches_exact_name(&vendor) {
+                let mut found_child = false;
+                if let Ok(vk) = root.open_subkey_with_flags(&vendor, KEY_READ) {
+                    for child in vk.enum_keys().flatten() {
+                        found_child = true;
+                        let full_child = format!(r"{}\{}", full_vendor, child);
+                        if !seen_reg_keys.insert(full_child.to_ascii_lowercase()) {
+                            continue;
+                        }
+                        if is_reg_key_guard_safe(&full_child) {
+                            items.push(ScanItem {
+                                id: format!("app_reg:{}", full_child.to_ascii_lowercase()),
+                                app: resolved_target.name.clone(),
+                                category: "Registry".to_string(),
+                                group_key: format!("app:{}", resolved_target.id),
+                                desc: format!(r"Software key: {}\{}", vendor, child),
+                                path: full_child.clone(),
+                                needs_admin,
+                                evidence_kind: EvidenceKind::NameOnly,
+                                evidence: format!(
+                                    "Subkey under matching vendor/app key '{}'",
+                                    vendor
+                                ),
+                                impact: "Exports a .reg backup before removing.".to_string(),
+                                action: CleanAction::RegKey,
+                                tier: CleanTier::PromptCard,
+                                engine: ScanEngine::Residue,
+                                reg_full_name: Some(full_child),
+                                ..ScanItem::default()
+                            });
+                        }
+                    }
+                }
+                if is_reg_key_guard_safe(&full_vendor) {
+                    if seen_reg_keys.insert(full_vendor.to_ascii_lowercase()) {
+                        items.push(ScanItem {
+                            id: format!("app_reg:{}", full_vendor.to_ascii_lowercase()),
+                            app: resolved_target.name.clone(),
+                            category: "Registry".to_string(),
+                            group_key: format!("app:{}", resolved_target.id),
+                            desc: format!("Software key: {}", vendor),
+                            path: full_vendor.clone(),
+                            needs_admin,
+                            evidence_kind: EvidenceKind::NameOnly,
+                            evidence: "Matches target app name".to_string(),
+                            impact: "Exports a .reg backup before removing.".to_string(),
+                            action: CleanAction::RegKey,
+                            tier: CleanTier::PromptCard,
+                            engine: ScanEngine::Residue,
+                            reg_full_name: Some(full_vendor),
+                            ..ScanItem::default()
+                        });
+                    }
+                } else if !found_child && seen_reg_keys.insert(full_vendor.to_ascii_lowercase()) {
+                    // 3-segment trunk protection: report info-only so user knows it exists
+                    items.push(ScanItem {
+                        id: format!("app_reg_info:{}", full_vendor.to_ascii_lowercase()),
+                        app: resolved_target.name.clone(),
+                        category: "Registry".to_string(),
+                        group_key: format!("app:{}", resolved_target.id),
+                        desc: format!("Protected shallow key: {}", vendor),
+                        path: full_vendor,
+                        needs_admin,
+                        evidence_kind: EvidenceKind::System,
+                        evidence: "3-segment Software key kept read-only by kernel trunk guard."
+                            .to_string(),
+                        impact: "Informational only — ClearSpace requires >= 4 segments for registry deletion.".to_string(),
+                        action: CleanAction::None,
+                        tier: CleanTier::Never,
+                        engine: ScanEngine::Residue,
+                        ..ScanItem::default()
+                    });
+                }
+                continue;
+            }
+            // Check 2nd level (Vendor\Product)
+            if let Ok(vk) = root.open_subkey_with_flags(&vendor, KEY_READ) {
+                for product in vk.enum_keys().flatten() {
+                    if !profile.matches_vendor_product(&vendor, &product) {
+                        continue;
+                    }
+                    let full_prod = format!(r"{}\{}", full_vendor, product);
+                    if !seen_reg_keys.insert(full_prod.to_ascii_lowercase()) {
+                        continue;
+                    }
+                    if is_reg_key_guard_safe(&full_prod) {
+                        items.push(ScanItem {
+                            id: format!("app_reg:{}", full_prod.to_ascii_lowercase()),
+                            app: resolved_target.name.clone(),
+                            category: "Registry".to_string(),
+                            group_key: format!("app:{}", resolved_target.id),
+                            desc: format!(r"Software key: {}\{}", vendor, product),
+                            path: full_prod.clone(),
+                            needs_admin,
+                            evidence_kind: EvidenceKind::NameOnly,
+                            evidence: format!("Product key matches target app: {}", product),
+                            impact: "Exports a .reg backup before removing.".to_string(),
+                            action: CleanAction::RegKey,
+                            tier: CleanTier::PromptCard,
+                            engine: ScanEngine::Residue,
+                            reg_full_name: Some(full_prod),
+                            ..ScanItem::default()
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Startup Run / RunOnce values
+    let mut run_keys: Vec<(RegKey, String, String)> = Vec::new();
+    for leaf in ["Run", "RunOnce"] {
+        if let Some((user_hive, user_name)) = adapter.effective_user_hive() {
+            run_keys.push((
+                user_hive,
+                format!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\{}", leaf),
+                format!(r"{}\SOFTWARE\Microsoft\Windows\CurrentVersion\{}", user_name, leaf),
+            ));
+        }
+    }
+    for leaf in ["Run", "RunOnce"] {
+        run_keys.push((
+            RegKey::predef(HKEY_LOCAL_MACHINE),
+            format!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\{}", leaf),
+            format!(r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\{}", leaf),
+        ));
+        run_keys.push((
+            RegKey::predef(HKEY_LOCAL_MACHINE),
+            format!(r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\{}", leaf),
+            format!(
+                r"HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\{}",
+                leaf
+            ),
+        ));
+    }
+    for (hive, sub, full_name) in run_keys {
+        let Ok(k) = hive.open_subkey_with_flags(&sub, KEY_READ) else {
+            continue;
+        };
+        let is_lm = full_name.starts_with("HKEY_LOCAL_MACHINE");
+        for (val_name, raw_val) in k.enum_values().flatten() {
+            if val_name.trim().is_empty() {
+                continue;
+            }
+            let data_str = match raw_val.vtype {
+                RegType::REG_SZ | RegType::REG_EXPAND_SZ => {
+                    encode_reg_bytes_to_json(
+                        reg_type_to_str(raw_val.vtype).unwrap_or("REG_SZ"),
+                        &raw_val.bytes,
+                    )
+                    .ok()
+                    .and_then(|ev| ev.value_data.as_str().map(str::to_string))
+                    .unwrap_or_default()
+                }
+                _ => continue,
+            };
+            let expanded = adapter.expand_env(&data_str);
+            let exe = extract_cmd_exe_path(&expanded, &path_exists_no_unc);
+            let path_hit = !exe.is_empty() && profile.path_under_install_dirs(&exe);
+            let name_hit = profile.matches_exact_name(&val_name);
+            if !path_hit && !name_hit {
+                continue;
+            }
+            if !is_reg_value_guard_safe(&full_name, &val_name) {
+                blocked_items.push(format!(r"{}\{}", full_name, val_name));
+                continue;
+            }
+            let ev_kind = if path_hit {
+                EvidenceKind::PathLinked
+            } else {
+                EvidenceKind::NameOnly
+            };
+            let id = format!("app_run:{}:{}", full_name, val_name);
+            maybe_recommend(&id, ev_kind, &mut recommended_ids);
+            items.push(ScanItem {
+                id,
+                app: resolved_target.name.clone(),
+                category: "Startup".to_string(),
+                group_key: format!("app:{}", resolved_target.id),
+                desc: format!("Startup entry: {}", val_name),
+                path: data_str,
+                needs_admin: is_lm,
+                evidence_kind: ev_kind,
+                evidence: if path_hit {
+                    format!("Points inside install directory: {}", exe)
+                } else {
+                    format!("Startup value name matches app: {}", val_name)
+                },
+                impact: "Backs up the Run key and records typed value data before removing."
+                    .to_string(),
+                action: CleanAction::RegValue,
+                tier: CleanTier::PromptCard,
+                engine: ScanEngine::Residue,
+                reg_full_name: Some(full_name.clone()),
+                value_name: Some(val_name),
+                ..ScanItem::default()
+            });
+        }
+    }
+
+    // 6. Services pointing inside target install dirs
+    let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    if let Ok(svc_root) =
+        hklm.open_subkey_with_flags(r"SYSTEM\CurrentControlSet\Services", KEY_READ)
+    {
+        for svc_name in svc_root.enum_keys().flatten() {
+            let Ok(svc_key) = svc_root.open_subkey_with_flags(&svc_name, KEY_READ) else {
+                continue;
+            };
+            let image_path = adapter.expand_env(&read_reg_string(&svc_key, "ImagePath"));
+            let Some(exe) = parse_service_image_path(&image_path, &sys_root, &path_exists_no_unc)
+            else {
+                continue;
+            };
+            if !profile.path_under_install_dirs(&exe) {
+                continue;
+            }
+            let reg_full =
+                format!(r"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\{}", svc_name);
+            if !is_reg_key_guard_safe(&reg_full) {
+                blocked_items.push(reg_full);
+                continue;
+            }
+            let disp = read_reg_string(&svc_key, "DisplayName");
+            let label = if !disp.is_empty() && !disp.starts_with('@') {
+                disp
+            } else {
+                svc_name.clone()
+            };
+            let id = format!("app_svc:{}", svc_name);
+            maybe_recommend(&id, EvidenceKind::PathLinked, &mut recommended_ids);
+            items.push(ScanItem {
+                id,
+                app: resolved_target.name.clone(),
+                category: "Service".to_string(),
+                group_key: format!("app:{}", resolved_target.id),
+                desc: format!("Service: {}", label),
+                path: exe,
+                needs_admin: true,
+                evidence_kind: EvidenceKind::PathLinked,
+                evidence: "Service binary resides inside app install directory".to_string(),
+                impact: "Exports a .reg backup before stopping and removing the service."
+                    .to_string(),
+                action: CleanAction::Service,
+                tier: CleanTier::PromptCard,
+                engine: ScanEngine::Residue,
+                reg_full_name: Some(reg_full),
+                service_name: Some(svc_name),
+                ..ScanItem::default()
+            });
+        }
+    }
+
+    // 7. Scheduled Tasks (excluding \Microsoft\*)
+    let tasks_root = PathBuf::from(&sys_root).join("System32").join("Tasks");
+    if tasks_root.is_dir() {
+        let mut task_files = Vec::new();
+        collect_task_files(&tasks_root, &tasks_root, &mut task_files);
+        for (fallback_path, fallback_name, xml_path) in task_files {
+            let Some(xml) = read_task_xml_file(&xml_path) else {
+                continue;
+            };
+            let Some(summary) = parse_scheduled_task_xml(&xml, &fallback_path, &fallback_name)
+            else {
+                continue;
+            };
+            if summary
+                .task_path
+                .to_ascii_lowercase()
+                .starts_with(r"\microsoft\")
+            {
+                continue;
+            }
+            let mut matched_cmd = String::new();
+            for cmd in &summary.commands {
+                let expanded = adapter.expand_env(cmd);
+                let exe = extract_cmd_exe_path(&expanded, &path_exists_no_unc);
+                if !exe.is_empty() && profile.path_under_install_dirs(&exe) {
+                    matched_cmd = exe;
+                    break;
+                }
+            }
+            let name_hit = profile.matches_exact_name(&summary.task_name);
+            if matched_cmd.is_empty() && !name_hit {
+                continue;
+            }
+            let ev_kind = if !matched_cmd.is_empty() {
+                EvidenceKind::PathLinked
+            } else {
+                EvidenceKind::NameOnly
+            };
+            let id = format!("app_task:{}{}", summary.task_path, summary.task_name);
+            maybe_recommend(&id, ev_kind, &mut recommended_ids);
+            items.push(ScanItem {
+                id,
+                app: resolved_target.name.clone(),
+                category: "ScheduledTask".to_string(),
+                group_key: format!("app:{}", resolved_target.id),
+                desc: format!("Scheduled task: {}{}", summary.task_path, summary.task_name),
+                path: if matched_cmd.is_empty() {
+                    format!("{}{}", summary.task_path, summary.task_name)
+                } else {
+                    matched_cmd
+                },
+                needs_admin: true,
+                evidence_kind: ev_kind,
+                evidence: if ev_kind == EvidenceKind::PathLinked {
+                    "Task action points inside app install directory".to_string()
+                } else {
+                    format!("Task name matches app: {}", summary.task_name)
+                },
+                impact: "Exports task XML backup before unregistering.".to_string(),
+                action: CleanAction::Task,
+                tier: CleanTier::PromptCard,
+                engine: ScanEngine::Residue,
+                task_name: Some(summary.task_name),
+                task_path: Some(summary.task_path),
+                ..ScanItem::default()
+            });
+        }
+    }
+
+    // Order safely: Service -> Task -> RegValue -> RegKey -> File -> Folder -> Info
+    items.sort_by(|a, b| {
+        action_sort_rank(a.action)
+            .cmp(&action_sort_rank(b.action))
+            .then_with(|| b.bytes.cmp(&a.bytes))
+            .then_with(|| a.desc.to_lowercase().cmp(&b.desc.to_lowercase()))
+    });
+
+    let total_bytes = items
+        .iter()
+        .filter(|i| i.action != CleanAction::None)
+        .map(|i| i.bytes)
+        .sum();
+
+    AppArtifactScanResult {
+        app: resolved_target.clone(),
+        running_processes,
+        bundled_apps,
+        items,
+        recommended_ids,
+        blocked_items,
+        total_bytes,
+        duration_ms: start.elapsed().as_millis() as u64,
     }
 }

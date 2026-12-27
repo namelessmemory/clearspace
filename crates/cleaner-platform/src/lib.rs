@@ -20,6 +20,7 @@ pub use windows::WindowsAdapter as NativeAdapter;
 pub use macos::MacosAdapter as NativeAdapter;
 
 pub use cleaner_core::{
-    DriveInfo, InstalledApp, PermissionStatus, PlatformAdapter, ResidueScanOptions,
-    SystemActionKind, SystemActionResult, UndoReport,
+    AppArtifactScanResult, BundledAppMatch, DriveInfo, InstalledApp, PermissionStatus,
+    PlatformAdapter, ResidueScanOptions, StopAppProcessesReport, SystemActionKind,
+    SystemActionResult, UndoReport,
 };

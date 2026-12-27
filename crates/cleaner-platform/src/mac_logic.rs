@@ -6,13 +6,15 @@
 
 use crate::common::{dir_age_days_top_level, measure_dir_bytes_readonly, normalize_match_name};
 use cleaner_core::{
-    is_kernel_protected, is_metadata_reparse, is_path_guard_safe, is_symlink_or_reparse,
-    CleanAction, CleanTier, EvidenceKind, InstalledApp, ScanEngine, ScanItem, TokenContext,
+    inspect_folder_content, is_kernel_protected, is_metadata_reparse, is_path_guard_safe,
+    is_symlink_or_reparse, AppArtifactScanResult, BundledAppMatch, CleanAction, CleanTier,
+    EvidenceKind, InstalledApp, ScanEngine, ScanItem, TokenContext, DEFAULT_CONTENT_SAMPLE_LIMIT,
 };
 use plist::Value as PlistValue;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 /// System/Apple identifiers never flagged as residue under `~/Library`.
 const PROTECTED_MAC_PREFIXES: &[&str] = &[
@@ -128,12 +130,35 @@ pub fn parse_app_bundle_plist(app_dir: &Path) -> Option<InstalledApp> {
         }
     });
 
+    let version = dict
+        .get("CFBundleShortVersionString")
+        .and_then(|v| v.as_string())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            dict.get("CFBundleVersion")
+                .and_then(|v| v.as_string())
+                .filter(|s| !s.trim().is_empty())
+        })
+        .map(|s| s.trim().to_string());
+
+    let app_path_str = app_dir.to_string_lossy().to_string();
+    let is_system_component = app_path_str.starts_with("/System/Applications")
+        || bundle_id
+            .as_deref()
+            .is_some_and(is_protected_macos_identifier);
+    let is_protected = is_system_component || is_kernel_protected(app_dir);
+
     Some(InstalledApp {
+        id: bundle_id.clone().unwrap_or_else(|| app_path_str.clone()),
         name,
         identifier: bundle_id,
         publisher,
-        install_location: Some(app_dir.to_string_lossy().to_string()),
+        version,
+        install_location: Some(app_path_str),
+        is_system_component,
+        is_protected,
         source: "AppBundle".to_string(),
+        ..InstalledApp::default()
     })
 }
 
@@ -605,4 +630,425 @@ fn parse_human_size(raw: &str) -> u64 {
     } else {
         0
     }
+}
+
+/// Detects companion / bundled macOS `.app` bundles related to `target`.
+/// Matches non-Apple Bundle ID sub-prefixes (`com.vendor.app.*`) or sibling apps inside
+/// the same `/Applications/<Suite>/` directory.
+pub fn find_bundled_macos_apps(
+    target: &InstalledApp,
+    all_apps: &[InstalledApp],
+) -> Vec<BundledAppMatch> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let target_id = target.id.to_ascii_lowercase();
+    let target_bundle = target
+        .identifier
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && !is_protected_macos_identifier(s));
+    let target_parent_suite = target.install_location.as_deref().and_then(|p| {
+        let path = Path::new(p);
+        let parent = path.parent()?;
+        let parent_str = parent.to_string_lossy().to_string();
+        if parent_str == "/Applications"
+            || parent_str == "/System/Applications"
+            || parent_str == "/Applications/Utilities"
+            || parent_str.ends_with("/Applications")
+        {
+            None
+        } else {
+            Some(parent_str)
+        }
+    });
+
+    for other in all_apps {
+        if other.id.to_ascii_lowercase() == target_id
+            || other.is_system_component
+            || other.is_protected
+        {
+            continue;
+        }
+        if !seen.insert(other.id.to_ascii_lowercase()) {
+            continue;
+        }
+
+        if let (Some(ref tb), Some(ref ob)) = (&target_bundle, &other.identifier) {
+            let ob_l = ob.trim().to_ascii_lowercase();
+            if ob_l.starts_with(&format!("{}.", tb)) {
+                out.push(BundledAppMatch {
+                    app: other.clone(),
+                    reason: format!("Shares Bundle ID prefix: {}.*", tb),
+                    high_confidence: true,
+                });
+                continue;
+            }
+        }
+
+        if let (Some(ref suite), Some(ref o_loc)) = (&target_parent_suite, &other.install_location) {
+            if let Some(op) = Path::new(o_loc).parent() {
+                if op.to_string_lossy() == suite.as_str() {
+                    out.push(BundledAppMatch {
+                        app: other.clone(),
+                        reason: format!("Located in same suite folder: {}", suite),
+                        high_confidence: true,
+                    });
+                }
+            }
+        }
+    }
+
+    out.sort_by(|a, b| a.app.name.to_lowercase().cmp(&b.app.name.to_lowercase()));
+    out
+}
+
+fn entry_matches_mac_targets(
+    entry_name: &str,
+    target_ids: &HashSet<String>,
+    target_names_norm: &HashSet<String>,
+    unrelated_ids: &HashSet<String>,
+    unrelated_names_norm: &HashSet<String>,
+) -> bool {
+    let base = strip_macos_entry_suffix(entry_name).to_ascii_lowercase();
+    let without_group = base.strip_prefix("group.").unwrap_or(&base);
+
+    if is_protected_macos_identifier(without_group) || is_protected_macos_identifier(&base) {
+        return false;
+    }
+
+    // Refuse if explicitly owned by an unrelated installed app.
+    if unrelated_ids.contains(without_group) || unrelated_ids.contains(&base) {
+        return false;
+    }
+
+    if target_ids.contains(without_group) || target_ids.contains(&base) {
+        return true;
+    }
+    for tid in target_ids {
+        if without_group.starts_with(&format!("{}.", tid)) {
+            return true;
+        }
+    }
+
+    let norm = normalize_match_name(without_group);
+    if norm.chars().count() >= 4
+        && target_names_norm.contains(&norm)
+        && !unrelated_names_norm.contains(&norm)
+    {
+        return true;
+    }
+
+    false
+}
+
+/// Scans a macOS `.app` bundle and its associated `~/Library` / `/Library` artifacts safely.
+/// Enforces symlink refusal, kernel denylist (logging excluded paths into `blocked_items`),
+/// and 200-file Content-Aware Guard on user-data directories.
+pub fn scan_macos_app_artifacts(
+    home: &Path,
+    target: &InstalledApp,
+    active_targets: &[&InstalledApp],
+    all_apps: &[InstalledApp],
+    running_paths: &[PathBuf],
+    ctx: &TokenContext,
+) -> AppArtifactScanResult {
+    let start = Instant::now();
+    let bundled_apps = find_bundled_macos_apps(target, all_apps);
+
+    let active_id_set: HashSet<String> = active_targets
+        .iter()
+        .map(|a| a.id.to_ascii_lowercase())
+        .collect();
+
+    let mut target_bundle_ids = HashSet::new();
+    let mut target_names_norm = HashSet::new();
+    let mut target_app_paths = Vec::new();
+    for app in active_targets {
+        if let Some(ref bid) = app.identifier {
+            let l = bid.trim().to_ascii_lowercase();
+            if !l.is_empty() && !is_protected_macos_identifier(&l) {
+                target_bundle_ids.insert(l);
+            }
+        }
+        let nn = normalize_match_name(&app.name);
+        if nn.chars().count() >= 4 && !is_protected_macos_identifier(&nn) {
+            target_names_norm.insert(nn);
+        }
+        if let Some(ref loc) = app.install_location {
+            target_app_paths.push(loc.to_lowercase());
+        }
+    }
+
+    let mut unrelated_bundle_ids = HashSet::new();
+    let mut unrelated_names_norm = HashSet::new();
+    for other in all_apps {
+        if active_id_set.contains(&other.id.to_ascii_lowercase()) {
+            continue;
+        }
+        if let Some(ref bid) = other.identifier {
+            unrelated_bundle_ids.insert(bid.trim().to_ascii_lowercase());
+        }
+        let nn = normalize_match_name(&other.name);
+        if !nn.is_empty() {
+            unrelated_names_norm.insert(nn);
+        }
+    }
+
+    let mut running_processes = Vec::new();
+    for rp in running_paths {
+        let s = rp.to_string_lossy().to_lowercase();
+        if target_app_paths
+            .iter()
+            .any(|ap| !ap.is_empty() && s.starts_with(ap.as_str()))
+        {
+            if let Some(name) = rp.file_name() {
+                let n = name.to_string_lossy().to_string();
+                if !running_processes.contains(&n) {
+                    running_processes.push(n);
+                }
+            }
+        }
+    }
+
+    let mut items = Vec::new();
+    let mut recommended_ids = Vec::new();
+    let mut blocked_items = Vec::new();
+    let mut seen_paths = HashSet::new();
+
+    // 1. `.app` bundles for active targets
+    for app in active_targets {
+        let Some(ref loc) = app.install_location else {
+            continue;
+        };
+        let app_path = Path::new(loc);
+        if !app_path.exists() {
+            continue;
+        }
+        if !matches!(is_symlink_or_reparse(app_path), Ok(false)) {
+            continue;
+        }
+        if is_kernel_protected(app_path) || !is_path_guard_safe(app_path, Some(ctx)) {
+            blocked_items.push(loc.clone());
+            continue;
+        }
+        if !seen_paths.insert(loc.to_lowercase()) {
+            continue;
+        }
+        let bytes = measure_dir_bytes_readonly(app_path);
+        let id = format!("mac_app:{}", loc.to_lowercase());
+        let needs_admin = loc.starts_with("/Applications/") || loc.starts_with("/System/");
+        if !app.is_protected && !app.is_system_component {
+            recommended_ids.push(id.clone());
+        }
+        items.push(ScanItem {
+            id,
+            app: app.name.clone(),
+            category: "InstallDir".to_string(),
+            group_key: format!("app:{}", app.id),
+            desc: format!("Application bundle: {}", app.name),
+            path: loc.clone(),
+            bytes,
+            files: 1,
+            needs_admin,
+            evidence_kind: EvidenceKind::PathLinked,
+            evidence: format!(
+                "Bundle path matches {}",
+                app.identifier.as_deref().unwrap_or(&app.name)
+            ),
+            impact: "Moves application bundle to Trash (restorable).".to_string(),
+            action: CleanAction::Folder,
+            tier: CleanTier::PromptCard,
+            engine: ScanEngine::Residue,
+            bundle_id: app.identifier.clone(),
+            ..ScanItem::default()
+        });
+    }
+
+    // 2. Scan ~/Library and /Library subdirectories
+    let scan_dirs: Vec<(PathBuf, &str, bool)> = vec![
+        (home.join("Library/Application Support"), "AppData", false),
+        (home.join("Library/Caches"), "AppData", false),
+        (home.join("Library/Preferences"), "AppData", false),
+        (home.join("Library/Logs"), "AppData", false),
+        (home.join("Library/Saved Application State"), "AppData", false),
+        (home.join("Library/HTTPStorages"), "AppData", false),
+        (home.join("Library/WebKit"), "AppData", false),
+        (home.join("Library/Containers"), "AppData", false),
+        (home.join("Library/Group Containers"), "AppData", false),
+        (home.join("Library/LaunchAgents"), "Startup", false),
+        (PathBuf::from("/Library/Application Support"), "AppData", true),
+        (PathBuf::from("/Library/Caches"), "AppData", true),
+        (PathBuf::from("/Library/Preferences"), "AppData", true),
+        (PathBuf::from("/Library/LaunchAgents"), "Startup", true),
+        (PathBuf::from("/Library/LaunchDaemons"), "Service", true),
+    ];
+
+    for (dir, category, needs_admin) in scan_dirs {
+        if !matches!(is_symlink_or_reparse(&dir), Ok(false)) || !dir.is_dir() {
+            continue;
+        }
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let entry_name = entry.file_name().to_string_lossy().to_string();
+            let entry_path = entry.path();
+            if !entry_matches_mac_targets(
+                &entry_name,
+                &target_bundle_ids,
+                &target_names_norm,
+                &unrelated_bundle_ids,
+                &unrelated_names_norm,
+            ) {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&entry_path) else {
+                continue;
+            };
+            if is_metadata_reparse(&meta) {
+                continue;
+            }
+            let full_str = entry_path.to_string_lossy().to_string();
+            if is_kernel_protected(&entry_path) || !is_path_guard_safe(&entry_path, Some(ctx)) {
+                blocked_items.push(full_str);
+                continue;
+            }
+            if !seen_paths.insert(full_str.to_lowercase()) {
+                continue;
+            }
+
+            let is_dir = meta.is_dir();
+            let bytes = if is_dir {
+                measure_dir_bytes_readonly(&entry_path)
+            } else {
+                meta.len()
+            };
+            let (age_days, last_write_ticks) = if is_dir {
+                dir_age_days_top_level(&entry_path)
+            } else {
+                (-1, 0)
+            };
+
+            let mut evidence_kind = EvidenceKind::PathLinked;
+            let mut evidence = format!("Matched app identifier/name: {}", entry_name);
+            let mut recommend = !target.is_protected && !target.is_system_component;
+
+            if is_dir && category == "AppData" {
+                let profile = inspect_folder_content(&entry_path, DEFAULT_CONTENT_SAMPLE_LIMIT);
+                if profile.has_user_data {
+                    evidence_kind = EvidenceKind::UserData;
+                    evidence.push_str(&format!(
+                        " [Content Alert: user files detected, e.g. {}]",
+                        profile.first_user_ext
+                    ));
+                    recommend = false;
+                }
+            }
+
+            let action = if is_dir {
+                CleanAction::Folder
+            } else {
+                CleanAction::File
+            };
+            let id = format!("mac_res:{}", full_str.to_lowercase());
+            if recommend {
+                recommended_ids.push(id.clone());
+            }
+
+            items.push(ScanItem {
+                id,
+                app: target.name.clone(),
+                category: category.to_string(),
+                group_key: format!("app:{}", target.id),
+                desc: format!("{}: {}", category, entry_name),
+                path: full_str,
+                bytes,
+                files: 1,
+                age_days,
+                last_write_ticks,
+                needs_admin,
+                evidence_kind,
+                evidence,
+                impact: "Moves item to Trash (restorable).".to_string(),
+                action,
+                tier: CleanTier::PromptCard,
+                engine: ScanEngine::Residue,
+                bundle_id: Some(strip_macos_entry_suffix(&entry_name).to_string()),
+                ..ScanItem::default()
+            });
+        }
+    }
+
+    let total_bytes = items.iter().map(|i| i.bytes).sum();
+    AppArtifactScanResult {
+        app: target.clone(),
+        running_processes,
+        bundled_apps,
+        items,
+        recommended_ids,
+        blocked_items,
+        total_bytes,
+        duration_ms: start.elapsed().as_millis() as u64,
+    }
+}
+
+/// Critical macOS processes (plus ClearSpace itself) that may NEVER be terminated.
+const PROTECTED_MACOS_PROCESSES: &[&str] = &[
+    "kernel_task",
+    "launchd",
+    "windowserver",
+    "finder",
+    "dock",
+    "loginwindow",
+    "systemuiserver",
+    "clearspace",
+];
+
+/// Returns `true` if `name` matches a protected macOS OS process or ClearSpace.
+pub fn is_protected_macos_process(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower.is_empty() || PROTECTED_MACOS_PROCESSES.contains(&lower.as_str())
+}
+
+/// Filters live macOS processes strictly to PIDs whose executable path resides inside one of
+/// `target_app_paths` (`.app` bundle directories), refusing PID <= 1, `self_pid`, and OS processes.
+pub fn filter_macos_target_pids(
+    processes: &[(u32, PathBuf)],
+    target_app_paths: &[String],
+    self_pid: u32,
+) -> Vec<(u32, String)> {
+    let prefixes: Vec<String> = target_app_paths
+        .iter()
+        .map(|p| p.trim_end_matches('/').to_lowercase())
+        .filter(|p| !p.is_empty() && p.ends_with(".app"))
+        .map(|p| format!("{}/", p))
+        .collect();
+    if prefixes.is_empty() {
+        return Vec::new();
+    }
+
+    let mut seen_pids = HashSet::new();
+    let mut out = Vec::new();
+    for (pid, path) in processes {
+        if *pid <= 1 || *pid == self_pid {
+            continue;
+        }
+        let s = path.to_string_lossy().to_lowercase();
+        if !prefixes.iter().any(|pref| s.starts_with(pref.as_str())) {
+            continue;
+        }
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if is_protected_macos_process(&name) {
+            continue;
+        }
+        if seen_pids.insert(*pid) {
+            out.push((*pid, name));
+        }
+    }
+
+    out.sort_by_key(|(pid, _)| *pid);
+    out
 }

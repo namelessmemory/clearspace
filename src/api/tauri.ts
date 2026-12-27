@@ -2,10 +2,14 @@ import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   AdvancedScanResponse,
+  AppArtifactScanResult,
   AppDiagnostics,
   CleanProgressEvent,
   CleanReport,
   DriveInfo,
+  InstalledApp,
+  InstalledAppsResponse,
+  LaunchUninstallerResponse,
   PermissionActionResult,
   PermissionsResponse,
   PolicyMutationRequest,
@@ -14,6 +18,7 @@ import type {
   ScanProgressEvent,
   ScanSmartRequest,
   SmartScanResponse,
+  StopAppProcessesReport,
   UndoReport,
   UndoSession,
 } from "../types/ipc";
@@ -84,6 +89,37 @@ export async function restoreUndoSession(sessionId: string): Promise<UndoReport>
 
 export async function revealPath(path: string): Promise<void> {
   return invoke<void>("reveal_path", { path });
+}
+
+export async function listInstalledApps(): Promise<InstalledAppsResponse> {
+  return invoke<InstalledAppsResponse>("list_installed_apps");
+}
+
+export async function scanAppArtifacts(
+  app: InstalledApp,
+  includeBundled: boolean,
+  selectedBundledIds: string[],
+): Promise<AppArtifactScanResult> {
+  return invoke<AppArtifactScanResult>("scan_app_artifacts", {
+    req: { app, includeBundled, selectedBundledIds },
+  });
+}
+
+export async function launchAppUninstaller(
+  app: InstalledApp,
+): Promise<LaunchUninstallerResponse> {
+  return invoke<LaunchUninstallerResponse>("launch_app_uninstaller", {
+    req: { app },
+  });
+}
+
+export async function stopAppProcesses(
+  app: InstalledApp,
+  bundledApps: InstalledApp[],
+): Promise<StopAppProcessesReport> {
+  return invoke<StopAppProcessesReport>("stop_app_processes", {
+    req: { app, bundledApps },
+  });
 }
 
 export function onScanProgress(

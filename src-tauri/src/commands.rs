@@ -3,10 +3,14 @@ use crate::engine::{
 };
 use crate::models::{
     AdvancedScanRequest, AdvancedScanResponse, AppDiagnostics, CleanReport, ExecutePlanRequest,
-    IgnoreItemRequest, PermissionActionResult, PermissionsResponse, PingResponse,
-    PolicyMutationRequest, ScanSmartRequest, SmartScanResponse,
+    IgnoreItemRequest, InstalledAppsResponse, LaunchUninstallerRequest, LaunchUninstallerResponse,
+    PermissionActionResult, PermissionsResponse, PingResponse, PolicyMutationRequest,
+    ScanAppArtifactsRequest, ScanSmartRequest, SmartScanResponse, StopAppProcessesRequest,
 };
-use cleaner_core::{DriveInfo, PolicySettings, UndoReport, UndoSession};
+use cleaner_core::{
+    AppArtifactScanResult, DriveInfo, PolicySettings, StopAppProcessesReport, UndoReport,
+    UndoSession,
+};
 use std::path::PathBuf;
 use tauri::{AppHandle, Emitter, State};
 
@@ -324,4 +328,91 @@ pub async fn reveal_path(path: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || engine::reveal_in_file_manager(&path))
         .await
         .map_err(|e| format!("task join error: {}", e))?
+}
+
+#[tauri::command]
+pub async fn list_installed_apps(
+    state: State<'_, AppState>,
+) -> Result<InstalledAppsResponse, String> {
+    let (cfg, sid, prof) = clone_state_context(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        {
+            let adapter = adapter_from_parts(&cfg, sid, prof);
+            Ok(engine::run_list_installed_apps(&adapter))
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            let _ = (cfg, sid, prof);
+            Err("Listing installed apps is only supported on Windows and macOS.".to_string())
+        }
+    })
+    .await
+    .map_err(|e| format!("task join error: {}", e))?
+}
+
+#[tauri::command]
+pub async fn scan_app_artifacts(
+    state: State<'_, AppState>,
+    req: ScanAppArtifactsRequest,
+) -> Result<AppArtifactScanResult, String> {
+    let (cfg, sid, prof) = clone_state_context(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        {
+            let adapter = adapter_from_parts(&cfg, sid, prof);
+            Ok(engine::run_scan_app_artifacts(&adapter, &req))
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            let _ = (cfg, sid, prof, req);
+            Err("Scanning app artifacts is only supported on Windows and macOS.".to_string())
+        }
+    })
+    .await
+    .map_err(|e| format!("task join error: {}", e))?
+}
+
+#[tauri::command]
+pub async fn launch_app_uninstaller(
+    state: State<'_, AppState>,
+    req: LaunchUninstallerRequest,
+) -> Result<LaunchUninstallerResponse, String> {
+    let (cfg, sid, prof) = clone_state_context(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        {
+            let adapter = adapter_from_parts(&cfg, sid, prof);
+            engine::run_launch_app_uninstaller(&adapter, &req)
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            let _ = (cfg, sid, prof, req);
+            Err("Launching official uninstallers is only supported on Windows and macOS.".to_string())
+        }
+    })
+    .await
+    .map_err(|e| format!("task join error: {}", e))?
+}
+
+#[tauri::command]
+pub async fn stop_app_processes(
+    state: State<'_, AppState>,
+    req: StopAppProcessesRequest,
+) -> Result<StopAppProcessesReport, String> {
+    let (cfg, sid, prof) = clone_state_context(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        {
+            let adapter = adapter_from_parts(&cfg, sid, prof);
+            engine::run_stop_app_processes(&adapter, &req)
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            let _ = (cfg, sid, prof, req);
+            Err("Stopping app processes is only supported on Windows and macOS.".to_string())
+        }
+    })
+    .await
+    .map_err(|e| format!("task join error: {}", e))?
 }

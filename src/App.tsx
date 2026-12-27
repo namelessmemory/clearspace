@@ -7,6 +7,8 @@ import {
   getPolicy,
   ignoreItem,
   isTauriRuntime,
+  launchAppUninstaller,
+  listInstalledApps,
   listUndoSessions,
   onCleanProgress,
   onScanProgress,
@@ -14,11 +16,14 @@ import {
   restoreUndoSession,
   revealPath,
   scanAdvanced,
+  scanAppArtifacts,
   scanSmart,
+  stopAppProcesses,
   updatePolicy,
 } from "./api/tauri";
 import { AboutPrivacyView } from "./components/AboutPrivacyView";
 import { AdvancedCleanView } from "./components/AdvancedCleanView";
+import { AppUninstallerView } from "./components/AppUninstallerView";
 import { DecisionCardModal } from "./components/DecisionCardModal";
 import { DryRunDrawer } from "./components/DryRunDrawer";
 import { Sidebar } from "./components/Sidebar";
@@ -26,10 +31,12 @@ import { SmartCleanView } from "./components/SmartCleanView";
 import { UndoCenterView } from "./components/UndoCenterView";
 import { t, type Locale } from "./i18n";
 import type {
+  AppArtifactScanResult,
   AppDiagnostics,
   CleanProgressEvent,
   CleanReport,
   DriveInfo,
+  InstalledApp,
   NavTab,
   PermissionsResponse,
   PolicyMutationRequest,
@@ -127,6 +134,18 @@ export default function App() {
   const [restoringId, setRestoringId] = useState<string | null>(null);
   const [lastUndoReport, setLastUndoReport] = useState<UndoReport | null>(null);
   const [policy, setPolicy] = useState<PolicySettings | null>(null);
+
+  // App Uninstaller state
+  const [installedApps, setInstalledApps] = useState<InstalledApp[]>([]);
+  const [appsLoading, setAppsLoading] = useState(false);
+  const [appsDurationMs, setAppsDurationMs] = useState<number | null>(null);
+  const [appsLoadedOnce, setAppsLoadedOnce] = useState(false);
+  const [selectedApp, setSelectedApp] = useState<InstalledApp | null>(null);
+  const [artifactScan, setArtifactScan] = useState<AppArtifactScanResult | null>(null);
+  const [scanningArtifacts, setScanningArtifacts] = useState(false);
+  const [selectedBundledIds, setSelectedBundledIds] = useState<string[]>([]);
+  const [stoppingProcesses, setStoppingProcesses] = useState(false);
+  const [launchingOfficial, setLaunchingOfficial] = useState(false);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -483,6 +502,195 @@ export default function App() {
     [showError],
   );
 
+  const refreshInstalledApps = useCallback(async () => {
+    if (!isTauriEnv) return;
+    setAppsLoading(true);
+    setErrorBanner(null);
+    try {
+      const resp = await listInstalledApps();
+      setInstalledApps(resp.apps);
+      setAppsDurationMs(resp.durationMs);
+      setAppsLoadedOnce(true);
+    } catch (err) {
+      showError(err);
+    } finally {
+      setAppsLoading(false);
+    }
+  }, [isTauriEnv, showError]);
+
+  useEffect(() => {
+    if (activeTab === "uninstall" && isTauriEnv && !appsLoadedOnce && !appsLoading) {
+      void refreshInstalledApps();
+    }
+  }, [activeTab, isTauriEnv, appsLoadedOnce, appsLoading, refreshInstalledApps]);
+
+  const runScanArtifacts = useCallback(
+    async (app: InstalledApp, bundledIds: string[]) => {
+      if (!isTauriEnv) return;
+      setScanningArtifacts(true);
+      setErrorBanner(null);
+      try {
+        const res = await scanAppArtifacts(app, bundledIds.length > 0, bundledIds);
+        setArtifactScan(res);
+      } catch (err) {
+        showError(err);
+      } finally {
+        setScanningArtifacts(false);
+      }
+    },
+    [isTauriEnv, showError],
+  );
+
+  const handleSelectApp = useCallback(
+    async (app: InstalledApp) => {
+      setSelectedApp(app);
+      setArtifactScan(null);
+      setCleanReport(null);
+      setSelectedBundledIds([]);
+      if (!isTauriEnv) return;
+      setScanningArtifacts(true);
+      setErrorBanner(null);
+      try {
+        const res = await scanAppArtifacts(app, true, []);
+        setArtifactScan(res);
+        setSelectedBundledIds(
+          res.bundledApps.filter((b) => b.highConfidence).map((b) => b.app.id),
+        );
+      } catch (err) {
+        showError(err);
+      } finally {
+        setScanningArtifacts(false);
+      }
+    },
+    [isTauriEnv, showError],
+  );
+
+  const handleToggleBundled = useCallback(
+    (bundledId: string) => {
+      if (!selectedApp) return;
+      const next = selectedBundledIds.includes(bundledId)
+        ? selectedBundledIds.filter((id) => id !== bundledId)
+        : [...selectedBundledIds, bundledId];
+      setSelectedBundledIds(next);
+      void runScanArtifacts(selectedApp, next);
+    },
+    [selectedApp, selectedBundledIds, runScanArtifacts],
+  );
+
+  const handleLaunchOfficial = useCallback(
+    async (app: InstalledApp) => {
+      setLaunchingOfficial(true);
+      setErrorBanner(null);
+      setInfoBanner(null);
+      try {
+        await launchAppUninstaller(app);
+        setInfoBanner(
+          t(locale, "uninstall.officialLaunchedMsg", { app: app.name }),
+        );
+      } catch (err) {
+        showError(err);
+      } finally {
+        setLaunchingOfficial(false);
+      }
+    },
+    [locale, showError],
+  );
+
+  const handleUninstallExecute = useCallback(
+    async (items: ScanItem[], isDry: boolean) => {
+      await runExecute(items, isDry);
+      if (!isDry) {
+        await refreshInstalledApps();
+        if (selectedApp) {
+          void runScanArtifacts(selectedApp, selectedBundledIds);
+        }
+      }
+    },
+    [runExecute, refreshInstalledApps, selectedApp, selectedBundledIds, runScanArtifacts],
+  );
+
+  const handleStopAppProcesses = useCallback(
+    async (app: InstalledApp, bundledApps: InstalledApp[]) => {
+      setStoppingProcesses(true);
+      setErrorBanner(null);
+      setInfoBanner(null);
+      try {
+        const res = await stopAppProcesses(app, bundledApps);
+        if (res.stillRunning.length > 0) {
+          const detail = res.failed.length > 0 ? ` (${res.failed.join("; ")})` : "";
+          setErrorBanner(
+            t(locale, "uninstall.stopStillRunningErr", {
+              procs: `${res.stillRunning.join(", ")}${detail}`,
+            }),
+          );
+        } else if (res.stoppedNames.length > 0) {
+          setInfoBanner(
+            t(locale, "uninstall.stopDoneMsg", {
+              procs: res.stoppedNames.join(", "),
+            }),
+          );
+        } else {
+          setInfoBanner(t(locale, "uninstall.stopNoneMsg"));
+        }
+        await refreshInstalledApps();
+        await runScanArtifacts(app, selectedBundledIds);
+      } catch (err) {
+        showError(err);
+      } finally {
+        setStoppingProcesses(false);
+      }
+    },
+    [locale, refreshInstalledApps, runScanArtifacts, selectedBundledIds, showError],
+  );
+
+  const handleStopAndCleanApp = useCallback(
+    async (
+      app: InstalledApp,
+      bundledApps: InstalledApp[],
+      items: ScanItem[],
+      isDry: boolean,
+    ) => {
+      setStoppingProcesses(true);
+      setErrorBanner(null);
+      setInfoBanner(null);
+      try {
+        const res = await stopAppProcesses(app, bundledApps);
+        if (res.stillRunning.length > 0) {
+          const detail = res.failed.length > 0 ? ` (${res.failed.join("; ")})` : "";
+          setErrorBanner(
+            t(locale, "uninstall.stopStillRunningErr", {
+              procs: `${res.stillRunning.join(", ")}${detail}`,
+            }),
+          );
+          await refreshInstalledApps();
+          await runScanArtifacts(app, selectedBundledIds);
+          return;
+        }
+        if (res.stoppedNames.length > 0) {
+          setInfoBanner(
+            t(locale, "uninstall.stopDoneMsg", {
+              procs: res.stoppedNames.join(", "),
+            }),
+          );
+        }
+      } catch (err) {
+        showError(err);
+        return;
+      } finally {
+        setStoppingProcesses(false);
+      }
+      await handleUninstallExecute(items, isDry);
+    },
+    [
+      locale,
+      refreshInstalledApps,
+      runScanArtifacts,
+      selectedBundledIds,
+      handleUninstallExecute,
+      showError,
+    ],
+  );
+
   const activeUndoCount = useMemo(
     () => undoSessions.filter((s) => !s.undone && s.entries.some((e) => e.undoable)).length,
     [undoSessions],
@@ -632,6 +840,45 @@ export default function App() {
             onExecute={(sel, isDry) => void runExecute(sel, isDry)}
             onIgnoreItem={(it) => void handleIgnoreAdvancedItem(it)}
             onRevealPath={(p) => void handleRevealPath(p)}
+          />
+        )}
+
+        {activeTab === "uninstall" && (
+          <AppUninstallerView
+            locale={locale}
+            isTauriEnv={isTauriEnv}
+            os={permissions?.os ?? diagnostics?.os ?? "windows"}
+            isElevated={permissions?.isElevated ?? false}
+            apps={installedApps}
+            appsLoading={appsLoading}
+            appsDurationMs={appsDurationMs}
+            selectedApp={selectedApp}
+            artifactScan={artifactScan}
+            scanningArtifacts={scanningArtifacts}
+            stoppingProcesses={stoppingProcesses}
+            launchingOfficial={launchingOfficial}
+            selectedBundledIds={selectedBundledIds}
+            executing={executing}
+            dryRun={dryRun}
+            cleanProgress={cleanProgress}
+            cleanReport={cleanReport}
+            onRefreshApps={() => void refreshInstalledApps()}
+            onSelectApp={(app) => void handleSelectApp(app)}
+            onToggleBundled={handleToggleBundled}
+            onRescanArtifacts={() => {
+              if (selectedApp) {
+                void runScanArtifacts(selectedApp, selectedBundledIds);
+              }
+            }}
+            onLaunchOfficial={(app) => void handleLaunchOfficial(app)}
+            onStopProcesses={(app, bundled) => void handleStopAppProcesses(app, bundled)}
+            onStopAndClean={(app, bundled, items, isDry) =>
+              void handleStopAndCleanApp(app, bundled, items, isDry)
+            }
+            onToggleDryRun={() => setDryRun((prev) => !prev)}
+            onExecuteClean={(items, isDry) => void handleUninstallExecute(items, isDry)}
+            onRevealPath={(p) => void handleRevealPath(p)}
+            onOpenUndo={() => setActiveTab("undo")}
           />
         )}
 

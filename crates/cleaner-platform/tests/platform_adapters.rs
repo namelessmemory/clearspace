@@ -12,16 +12,20 @@ use cleaner_platform::common::{
     sanitize_backup_filename, unique_backup_path, unix_secs_to_iso8601,
 };
 use cleaner_platform::mac_logic::{
-    discover_installed_apps_in_dirs, is_protected_macos_identifier, looks_like_bundle_id,
-    parse_app_bundle_plist, parse_brew_cleanup_dry_run, parse_simctl_unavailable_count,
-    parse_tmutil_local_snapshots, scan_macos_library_residue,
+    discover_installed_apps_in_dirs, filter_macos_target_pids, find_bundled_macos_apps,
+    is_protected_macos_identifier, looks_like_bundle_id, parse_app_bundle_plist,
+    parse_brew_cleanup_dry_run, parse_simctl_unavailable_count, parse_tmutil_local_snapshots,
+    scan_macos_app_artifacts, scan_macos_library_residue,
 };
 use cleaner_platform::win_logic::{
-    classify_uninstall_entry, decode_reg_json_to_bytes, encode_reg_bytes_to_json,
-    expand_windows_env_vars, extract_cmd_exe_path, extract_windows_drive_root,
-    is_name_protected, is_systemish_name, parse_recycle_bin_i_file, parse_scheduled_task_xml,
-    parse_service_image_path, resolve_muicache_path, strip_windows_long_prefix,
-    UninstallEntryRecord, UninstallStatus, WindowsResidueMatcher,
+    build_app_match_tokens, classify_uninstall_entry, decode_reg_json_to_bytes,
+    encode_reg_bytes_to_json, expand_windows_env_vars, extract_cmd_exe_path,
+    extract_windows_drive_root, filter_target_app_pids, find_bundled_windows_apps,
+    is_name_protected, is_systemish_name, join_windows_shell_args, lnk_bytes_reference_any_dir,
+    parse_recycle_bin_i_file,
+    parse_scheduled_task_xml, parse_service_image_path, parse_uninstall_command,
+    resolve_muicache_path, strip_windows_long_prefix, UninstallEntryRecord, UninstallStatus,
+    WindowsResidueMatcher,
 };
 use serde_json::json;
 use std::fs;
@@ -571,6 +575,7 @@ fn scan_macos_library_residue_matches_bundles_and_protects_apple_and_chat() {
         publisher: Some("keep".to_string()),
         install_location: Some("/Applications/Editor.app".to_string()),
         source: "AppBundle".to_string(),
+        ..InstalledApp::default()
     }];
 
     let ctx = TokenContext {
@@ -875,4 +880,305 @@ mod macos_live_tests {
         }
         assert!(canary_file.exists());
     }
+}
+
+// ============================================================================
+// 6. Targeted App Uninstaller & Bundle Detection Tests (Windows + macOS)
+// ============================================================================
+
+#[test]
+fn parse_uninstall_command_handles_msi_and_quoted_args() {
+    let (exe, args) =
+        parse_uninstall_command(r#"MsiExec.exe /I{11111111-2222-3333-4444-555555555555} /qn"#, &|_| false)
+            .expect("msiexec parse");
+    assert_eq!(exe.to_ascii_lowercase(), "msiexec.exe");
+    assert_eq!(args, vec!["/X{11111111-2222-3333-4444-555555555555}", "/qn"]);
+
+    let (exe2, args2) = parse_uninstall_command(
+        r#""C:\Program Files\Demo App\unins000.exe" /VERYSILENT /NORESTART"#,
+        &|_| false,
+    )
+    .expect("quoted parse");
+    assert_eq!(exe2, r"C:\Program Files\Demo App\unins000.exe");
+    assert_eq!(args2, vec!["/VERYSILENT", "/NORESTART"]);
+}
+
+#[test]
+fn find_bundled_windows_apps_detects_companions_and_ignores_giants() {
+    let main_app = InstalledApp {
+        id: r"HKLM\...\Uninstall\SuperNote".to_string(),
+        name: "SuperNote".to_string(),
+        publisher: Some("AcmeSoft".to_string()),
+        install_location: Some(r"C:\Program Files\SuperNote".to_string()),
+        install_date: Some("20261201".to_string()),
+        registry_key: Some(r"HKLM\...\Uninstall\SuperNote".to_string()),
+        ..InstalledApp::default()
+    };
+    let nested = InstalledApp {
+        id: r"HKLM\...\Uninstall\SuperNoteDriver".to_string(),
+        name: "Acme Driver".to_string(),
+        install_location: Some(r"C:\Program Files\SuperNote\Driver".to_string()),
+        ..InstalledApp::default()
+    };
+    let child_key = InstalledApp {
+        id: r"HKLM\...\Uninstall\SuperNoteExt".to_string(),
+        name: "Note Extension".to_string(),
+        ..InstalledApp::default()
+    };
+    let helper_suffix = InstalledApp {
+        id: r"HKCU\...\Uninstall\SuperNoteUpdater".to_string(),
+        name: "SuperNote Updater".to_string(),
+        ..InstalledApp::default()
+    };
+    let same_day = InstalledApp {
+        id: r"HKCU\...\Uninstall\AcmeClip".to_string(),
+        name: "AcmeClip".to_string(),
+        publisher: Some("AcmeSoft".to_string()),
+        install_date: Some("20261201".to_string()),
+        ..InstalledApp::default()
+    };
+    let giant_main = InstalledApp {
+        id: "ms_a".to_string(),
+        name: "Edge".to_string(),
+        publisher: Some("Microsoft Corporation".to_string()),
+        install_date: Some("20261201".to_string()),
+        ..InstalledApp::default()
+    };
+    let giant_other = InstalledApp {
+        id: "ms_b".to_string(),
+        name: "VS Code".to_string(),
+        publisher: Some("Microsoft Corporation".to_string()),
+        install_date: Some("20261201".to_string()),
+        ..InstalledApp::default()
+    };
+
+    let all = vec![
+        main_app.clone(),
+        nested.clone(),
+        child_key.clone(),
+        helper_suffix.clone(),
+        same_day.clone(),
+        giant_main.clone(),
+        giant_other.clone(),
+    ];
+    let links = vec![(
+        child_key.id.clone(),
+        "SuperNote".to_string(),
+        String::new(),
+    )];
+
+    let found = find_bundled_windows_apps(&main_app, &all, &links);
+    assert!(found.iter().any(|m| m.app.id == nested.id && m.high_confidence));
+    assert!(found.iter().any(|m| m.app.id == child_key.id && m.high_confidence));
+    assert!(found.iter().any(|m| m.app.id == helper_suffix.id && !m.high_confidence));
+    assert!(found.iter().any(|m| m.app.id == same_day.id && !m.high_confidence));
+
+    // Giant publishers must NEVER match purely on install date + publisher
+    let ms_found = find_bundled_windows_apps(&giant_main, &all, &[]);
+    assert!(!ms_found.iter().any(|m| m.app.id == giant_other.id));
+}
+
+#[test]
+fn build_app_match_tokens_prevents_collisions_with_unrelated_apps() {
+    let target = InstalledApp {
+        id: "t1".to_string(),
+        name: "Alpha Studio".to_string(),
+        install_location: Some(r"C:\Program Files\AlphaStudio".to_string()),
+        ..InstalledApp::default()
+    };
+    let unrelated = InstalledApp {
+        id: "u1".to_string(),
+        name: "Beta Studio".to_string(),
+        install_location: Some(r"C:\Program Files\BetaStudio".to_string()),
+        ..InstalledApp::default()
+    };
+    let profile = build_app_match_tokens(&[&target], &[&unrelated]);
+    assert!(profile.matches_exact_name("Alpha Studio"));
+    assert!(profile.matches_exact_name("AlphaStudio"));
+    assert!(!profile.matches_exact_name("Studio"), "shared token must be removed");
+    assert!(!profile.matches_exact_name("Beta Studio"));
+    assert!(!profile.matches_exact_name("Microsoft"));
+    assert!(profile.path_under_install_dirs(r"c:\program files\alphastudio\bin\alpha.exe"));
+    assert!(!profile.path_under_install_dirs(r"c:\program files\alphastudio2\bin\app.exe"));
+}
+
+#[test]
+fn lnk_bytes_reference_any_dir_matches_ascii_and_utf16le() {
+    let dirs = vec![r"c:\program files\coolapp".to_string()];
+    let mut ascii_blob = vec![0u8; 10];
+    ascii_blob.extend_from_slice(br"C:\Program Files\CoolApp\cool.exe");
+    ascii_blob.push(0);
+    assert!(lnk_bytes_reference_any_dir(&ascii_blob, &dirs));
+
+    let mut utf16_blob = vec![0x01u8]; // odd offset alignment test
+    for u in r"C:\Program Files\CoolApp\launcher.exe".encode_utf16() {
+        utf16_blob.extend_from_slice(&u.to_le_bytes());
+    }
+    assert!(lnk_bytes_reference_any_dir(&utf16_blob, &dirs));
+    assert!(!lnk_bytes_reference_any_dir(b"unrelated shortcut bytes", &dirs));
+}
+
+#[test]
+fn macos_uninstaller_detects_bundles_user_data_and_blocks_kernel_denylist() {
+    let fx = TempDir::new("mac_uninstall_sandbox");
+    let home = fx.path().join("home");
+    let apps_dir = home.join("Applications");
+    let lib = home.join("Library");
+    fs::create_dir_all(apps_dir.join("FooApp.app/Contents")).unwrap();
+    fs::create_dir_all(apps_dir.join("FooAppHelper.app/Contents")).unwrap();
+    fs::create_dir_all(lib.join("Application Support/com.example.fooapp")).unwrap();
+    fs::create_dir_all(lib.join("Caches/com.example.fooapp")).unwrap();
+    fs::create_dir_all(lib.join("Preferences")).unwrap();
+    fs::create_dir_all(lib.join("Application Support/WeChat")).unwrap();
+
+    // User data file inside Application Support triggers Content-Aware Guard
+    write_file(
+        &lib.join("Application Support/com.example.fooapp/notes.docx"),
+        b"important doc",
+    );
+    write_file(&lib.join("Caches/com.example.fooapp/cache.tmp"), b"12345");
+    write_file(&lib.join("Preferences/com.example.fooapp.plist"), b"plist");
+
+    let target = InstalledApp {
+        id: "com.example.fooapp".to_string(),
+        name: "FooApp".to_string(),
+        identifier: Some("com.example.fooapp".to_string()),
+        install_location: Some(apps_dir.join("FooApp.app").to_string_lossy().to_string()),
+        source: "AppBundle".to_string(),
+        ..InstalledApp::default()
+    };
+    let helper = InstalledApp {
+        id: "com.example.fooapp.helper".to_string(),
+        name: "FooApp Helper".to_string(),
+        identifier: Some("com.example.fooapp.helper".to_string()),
+        install_location: Some(apps_dir.join("FooAppHelper.app").to_string_lossy().to_string()),
+        source: "AppBundle".to_string(),
+        ..InstalledApp::default()
+    };
+    let all_apps = vec![target.clone(), helper.clone()];
+
+    let bundled = find_bundled_macos_apps(&target, &all_apps);
+    assert_eq!(bundled.len(), 1);
+    assert_eq!(bundled[0].app.id, helper.id);
+    assert!(bundled[0].high_confidence);
+
+    let ctx = TokenContext {
+        home: Some(home.to_string_lossy().to_string()),
+        lib_caches: Some(lib.join("Caches").to_string_lossy().to_string()),
+        lib_logs: Some(lib.join("Logs").to_string_lossy().to_string()),
+        lib_app_support: Some(lib.join("Application Support").to_string_lossy().to_string()),
+        lib_prefs: Some(lib.join("Preferences").to_string_lossy().to_string()),
+        ..TokenContext::default()
+    };
+
+    let res = scan_macos_app_artifacts(&home, &target, &[&target, &helper], &all_apps, &[], &ctx);
+    let data_item = res
+        .items
+        .iter()
+        .find(|i| i.path.contains("Application Support") && i.path.contains("com.example.fooapp"))
+        .expect("Application Support match");
+    assert_eq!(data_item.evidence_kind, EvidenceKind::UserData);
+    assert!(
+        !res.recommended_ids.contains(&data_item.id),
+        "UserData folder MUST NOT be recommended by default"
+    );
+
+    let cache_item = res
+        .items
+        .iter()
+        .find(|i| i.path.contains("Caches") && i.path.contains("com.example.fooapp"))
+        .expect("Caches match");
+    assert!(res.recommended_ids.contains(&cache_item.id));
+
+    // Kernel-protected WeChat directory must NEVER appear in items
+    assert!(!res.items.iter().any(|i| i.path.to_lowercase().contains("wechat")));
+}
+
+#[test]
+fn filter_target_app_pids_matches_install_dir_and_blocks_system_and_self() {
+    let dirs = vec![r"D:\百度网盘\安装包\BaiduNetdisk".to_string()];
+    let procs = vec![
+        (4u32, "System".to_string(), None),
+        (
+            1234u32,
+            "YunDetectService".to_string(),
+            Some(PathBuf::from(
+                r"D:\百度网盘\安装包\BaiduNetdisk\YunDetectService.exe",
+            )),
+        ),
+        (
+            2222u32,
+            "ClearSpace".to_string(),
+            Some(PathBuf::from(
+                r"D:\百度网盘\安装包\BaiduNetdisk\ClearSpace.exe",
+            )),
+        ),
+        (
+            3333u32,
+            "explorer".to_string(),
+            Some(PathBuf::from(
+                r"D:\百度网盘\安装包\BaiduNetdisk\explorer.exe",
+            )),
+        ),
+        (
+            4444u32,
+            "svchost".to_string(),
+            Some(PathBuf::from(r"C:\Windows\System32\svchost.exe")),
+        ),
+        (
+            5555u32,
+            "OtherApp".to_string(),
+            Some(PathBuf::from(r"D:\百度网盘\安装包\BaiduNetdisk2\OtherApp.exe")),
+        ),
+        (
+            6666u32,
+            "SelfApp".to_string(),
+            Some(PathBuf::from(r"D:\百度网盘\安装包\BaiduNetdisk\SelfApp.exe")),
+        ),
+    ];
+
+    let hits = filter_target_app_pids(&procs, &dirs, 6666);
+    assert_eq!(hits, vec![(1234u32, "YunDetectService.exe".to_string())]);
+}
+
+#[test]
+fn filter_macos_target_pids_matches_bundle_and_blocks_protected() {
+    let apps = vec!["/Applications/DemoApp.app".to_string()];
+    let procs = vec![
+        (1u32, PathBuf::from("/sbin/launchd")),
+        (
+            100u32,
+            PathBuf::from("/Applications/DemoApp.app/Contents/MacOS/DemoApp"),
+        ),
+        (
+            200u32,
+            PathBuf::from("/Applications/DemoApp.app/Contents/MacOS/ClearSpace"),
+        ),
+        (
+            300u32,
+            PathBuf::from("/Applications/DemoApp.app/Contents/MacOS/SelfBin"),
+        ),
+        (
+            400u32,
+            PathBuf::from("/Applications/DemoApp2.app/Contents/MacOS/DemoApp2"),
+        ),
+    ];
+
+    let hits = filter_macos_target_pids(&procs, &apps, 300);
+    assert_eq!(hits, vec![(100u32, "DemoApp".to_string())]);
+}
+
+#[test]
+fn join_windows_shell_args_quotes_spaces_and_backslashes() {
+    let args = vec![
+        "/VERYSILENT".to_string(),
+        r"C:\Program Files\My App\".to_string(),
+        r#"key="val""#.to_string(),
+        "".to_string(),
+    ];
+    let joined = join_windows_shell_args(&args);
+    assert_eq!(
+        joined,
+        r#"/VERYSILENT "C:\Program Files\My App\\" "key=\"val\"" """#
+    );
 }

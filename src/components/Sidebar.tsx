@@ -5,6 +5,7 @@ import {
   InfoIcon,
   LayersIcon,
   MoonIcon,
+  PackageIcon,
   ShieldIcon,
   SparklesIcon,
   SunIcon,
@@ -56,6 +57,11 @@ export function Sidebar({
       label: t(locale, "nav.residue"),
       icon: <TrashIcon size={16} />,
       badge: residueCount > 0 ? residueCount : undefined,
+    },
+    {
+      id: "uninstall",
+      label: t(locale, "nav.uninstall"),
+      icon: <PackageIcon size={16} />,
     },
     {
       id: "undo",

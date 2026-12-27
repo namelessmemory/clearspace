@@ -1,16 +1,18 @@
 use crate::models::{
     AdvancedScanRequest, AdvancedScanResponse, AppDiagnostics, CleanItemResult, CleanProgressEvent,
-    CleanReport, DriveDelta, ExecutePlanRequest, IgnoreItemRequest, PermissionActionResult,
-    PermissionsResponse, PolicyMutationRequest, ScanProgressEvent, ScanSmartRequest,
-    SmartScanResponse,
+    CleanReport, DriveDelta, ExecutePlanRequest, IgnoreItemRequest, InstalledAppsResponse,
+    LaunchUninstallerRequest, LaunchUninstallerResponse, PermissionActionResult,
+    PermissionsResponse, PolicyMutationRequest, ScanAppArtifactsRequest, ScanProgressEvent,
+    ScanSmartRequest, SmartScanResponse, StopAppProcessesRequest,
 };
 use cleaner_core::{
     apply_policy, build_smart_plan, expand_rule_targets, is_kernel_protected, is_path_guard_safe,
     is_reg_key_guard_safe, is_reg_value_guard_safe, is_symlink_or_reparse, load_rule_pack_from_str,
     load_rule_packs_from_dir, normalize_lexical_path, scan_targets_parallel, tree_operation,
-    CleanAction, CleanTier, DriveInfo, LoadedRuleSet, PlannerCapabilities, PlatformAdapter,
-    PolicySettings, ResidueScanOptions, ScanEngine, ScanItem, ScanProgress, SmartCleanPlan,
-    TargetOs, TreeOpOptions, UndoEntry, UndoJournal, UndoReport, UndoSession,
+    AppArtifactScanResult, CleanAction, CleanTier, DriveInfo, LoadedRuleSet, PlannerCapabilities,
+    PlatformAdapter, PolicySettings, ResidueScanOptions, ScanEngine, ScanItem, ScanProgress,
+    SmartCleanPlan, StopAppProcessesReport, TargetOs, TreeOpOptions, UndoEntry, UndoJournal,
+    UndoReport, UndoSession,
 };
 use cleaner_platform::common::{unix_secs_to_iso8601, utc_now_iso8601};
 use std::collections::{HashMap, HashSet};
@@ -1156,6 +1158,40 @@ pub fn restore_undo_session(
     adapter.restore_undo_session(&session_dir)
 }
 
+pub fn run_list_installed_apps(adapter: &dyn PlatformAdapter) -> InstalledAppsResponse {
+    let start = Instant::now();
+    let apps = adapter.list_installed_apps();
+    InstalledAppsResponse {
+        apps,
+        duration_ms: start.elapsed().as_millis() as u64,
+    }
+}
+
+pub fn run_scan_app_artifacts(
+    adapter: &dyn PlatformAdapter,
+    req: &ScanAppArtifactsRequest,
+) -> AppArtifactScanResult {
+    adapter.scan_app_artifacts(&req.app, req.include_bundled, &req.selected_bundled_ids)
+}
+
+pub fn run_launch_app_uninstaller(
+    adapter: &dyn PlatformAdapter,
+    req: &LaunchUninstallerRequest,
+) -> Result<LaunchUninstallerResponse, String> {
+    let message = adapter.launch_official_uninstaller(&req.app)?;
+    Ok(LaunchUninstallerResponse {
+        launched: true,
+        message,
+    })
+}
+
+pub fn run_stop_app_processes(
+    adapter: &dyn PlatformAdapter,
+    req: &StopAppProcessesRequest,
+) -> Result<StopAppProcessesReport, String> {
+    adapter.stop_app_processes(&req.app, &req.bundled_apps)
+}
+
 pub fn validate_reveal_target(raw_path: &str) -> Result<PathBuf, String> {
     let trimmed = raw_path.trim().trim_matches('"');
     if trimmed.is_empty() {
@@ -1970,5 +2006,25 @@ mod tests {
             },
             None,
         );
+    }
+
+    #[test]
+    fn app_uninstaller_ipc_wrappers_return_apps_and_artifacts() {
+        let adapter = MockPlatformAdapter::new(&make_temp_dir("app_uninstall_ipc"));
+        let listed = run_list_installed_apps(&adapter);
+        assert!(listed.apps.is_empty());
+
+        let req = ScanAppArtifactsRequest {
+            app: InstalledApp {
+                id: "demo".to_string(),
+                name: "DemoApp".to_string(),
+                ..InstalledApp::default()
+            },
+            include_bundled: true,
+            selected_bundled_ids: Vec::new(),
+        };
+        let scan = run_scan_app_artifacts(&adapter, &req);
+        assert_eq!(scan.app.name, "DemoApp");
+        assert!(scan.items.is_empty());
     }
 }

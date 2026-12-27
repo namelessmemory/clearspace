@@ -73,6 +73,10 @@ pub fn run() {
             commands::list_undo_sessions,
             commands::undo_session,
             commands::reveal_path,
+            commands::list_installed_apps,
+            commands::scan_app_artifacts,
+            commands::launch_app_uninstaller,
+            commands::stop_app_processes,
         ])
         .run(tauri::generate_context!())
         .expect("error while running ClearSpace");
